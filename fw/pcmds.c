@@ -26,6 +26,8 @@
 #include "adc.h"
 #include "utils.h"
 #include "usb.h"
+#include "usb_mtp.h"
+#include "usb_msc.h"
 #include "fs_server.h"
 #include "irq.h"
 #include "config.h"
@@ -64,6 +66,7 @@
 
 const char cmd_amiga_help[] =
 "amiga keyboard - act as Amiga keyboard\n"
+"amiga keysync  - force Amiga keyboard resync\n"
 "amiga status   - show Amiga status";
 
 const char cmd_cpu_help[] =
@@ -613,8 +616,10 @@ cmd_amiga(int argc, char * const *argv)
 {
     if (argc < 2)
         return (RC_USER_HELP);
-    if (strncmp(argv[1], "keyboard", 1) == 0) {
+    if (strncmp(argv[1], "keyboard", 4) == 0) {
         keyboard_term();
+    } else if (strncmp(argv[1], "keysync", 4) == 0) {
+        keyboard_force_sync();
     } else if (strncmp(argv[1], "status", 1) == 0) {
         char *usbpowered;
         power_show();
@@ -640,6 +645,8 @@ cmd_amiga(int argc, char * const *argv)
         printf("USB Keyboards   %u\n", usb_keyboard_count);
         printf("USB Mice        %u\n", usb_mouse_count);
         printf("USB Joysticks   %u\n", usb_joystick_count);
+        printf("USB MSC Storage %u\n", usb_msc_count());
+        printf("USB MTP Storage %u\n", usb_mtp_count());
         printf("HID Enabled     %s\n", hiden_is_set ? "Yes" : "No");
         printf("Amiga Keyboard  %s sync, %s wake%s\n",
                amiga_keyboard_lost_sync ? "Lost" :

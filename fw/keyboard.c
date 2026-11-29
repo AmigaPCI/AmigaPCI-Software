@@ -1251,14 +1251,23 @@ amiga_keyboard_sync(void)
             timer_kbsync = timer_tick_plus_usec(20);
             set_kbclk_1();
             amiga_keyboard_ack_expected = 1;
-            exti_reset_request(EXTI9);
-            exti_enable_request(EXTI9);
             sync_state++;
             break;
         case 3:  // Release KBDATA (high)
             if (!timer_tick_has_elapsed(timer_kbsync))
                 return;
             set_kbdat_1();
+            /*
+             * Re-enable the KBCLK interrupt only now, after our own KBCLK
+             * rising edge has settled. Enabling it in state 2 let that
+             * edge be captured as a bit of a message from the Amiga
+             * (the ISR accepts messages even without sync). That stalled
+             * keyboard_poll() for the 1 second message timeout while
+             * KBDATA was still held low, which hid the Amiga's sync ACK,
+             * so sync could never be regained.
+             */
+            exti_reset_request(EXTI9);
+            exti_enable_request(EXTI9);
             timer_kbsync = timer_tick_plus_msec(143);
             sync_state++;
             break;
@@ -1295,6 +1304,22 @@ amiga_keyboard_sync(void)
             kbdata_stuck = 0;
             break;
     }
+}
+
+/*
+ * keyboard_force_sync() drops the current Amiga keyboard sync so that
+ *                       keyboard_poll() runs the sync handshake again.
+ *                       This is handled the same as a detected loss of
+ *                       sync: once sync is regained, AS_NONE and then
+ *                       AS_LOST_SYNC are sent before any queued keys.
+ */
+void
+keyboard_force_sync(void)
+{
+    amiga_keyboard_msg_sync  = 0;
+    amiga_keyboard_has_sync  = 0;
+    amiga_keyboard_lost_sync = 2;
+    printf("Amiga keyboard resync requested\n");
 }
 
 /*

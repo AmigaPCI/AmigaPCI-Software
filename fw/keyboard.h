@@ -33,6 +33,7 @@ void keyboard_usb_input(usb_keyboard_report_t *report);  // USB keyboard input
 void keyboard_usb_input_mm(uint16_t *ch, uint count);    // USB multimedia input
 void keyboard_usb_input_sysctl(uint16_t buttons);        // USB system ctl key
 void keyboard_term(void);  // ASCII terminal input to Amiga
+void keyboard_force_sync(void);  // Force a re-sync with Amiga keyboard
 void keyboard_get_default_keys(uint start, uint count, uint8_t *buf);
 void keyboard_set_defaults(void);
 uint keyboard_reset_warning(void);
