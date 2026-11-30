@@ -46,6 +46,35 @@ void becboot_add(const char *name, int bootpri);
 #endif
 #define SHUTDOWN_MAX_SECS 60  // Max wait at exit for locks to be released
 
+#ifndef ROMFS
+#include <workbench/startup.h>
+#include <workbench/workbench.h>
+#include <inline/icon.h>
+struct Library *IconBase;
+
+/*
+ * When started from Workbench, libnix opens the __stdiowin console for
+ * Input() and Output() unless it is empty. libnix versions disagree on
+ * its type: the gcc 13 toolchain's __nocommandline tests and opens it as
+ * a char array (although libnix defines it as a char pointer), while
+ * gcc 16's uses it as a char pointer. Four zero bytes are empty either
+ * way, so libnix opens no window and becfs opens its own debug console
+ * (see wb_tooltypes()).
+ */
+ULONG __stdiowin = 0;
+static BPTR wb_con;         // Workbench DEBUG console
+static BPTR wb_old_output;  // Output() before wb_con was selected
+
+/*
+ * Public port which marks a running becfs. A becfs started from Workbench
+ * has no CLI number, so the Break command can't stop it. Instead, starting
+ * becfs again sends CTRL-C to the running becfs, which then shuts down.
+ * The port only marks the running instance and receives no messages.
+ */
+#define BECFS_PORT_NAME "becfs"
+static struct MsgPort instance_port;
+#endif
+
 const char *version = "\0$VER: becfs "VERSION" ("BUILD_DATE") \xA9 Chris Hooper";
 
 BOOL __check_abort_enabled = 0;       // Disable gcc clib2 ^C break handling
@@ -275,12 +304,109 @@ handle_messages(void)
 
 void __chkabort(void) { }             // Disable gcc libnix ^C break handling
 
+#ifndef ROMFS
+/*
+ * wb_tooltypes
+ * ------------
+ * Applies the tool types of the becfs icon when started from Workbench:
+ *     DEBUG         - show debug output in a console window
+ *     DEBUG=SERIAL  - send debug output to the serial port
+ *     TIMELIMIT     - limit runtime to 240 seconds (same as -t)
+ */
+static void
+wb_tooltypes(struct WBStartup *wbmsg, uint8_t *output_flag)
+{
+    struct WBArg      *wa = wbmsg->sm_ArgList;
+    struct DiskObject *dobj;
+    BPTR               olddir;
+    CONST_STRPTR      *tt;
+    STRPTR             val;
+
+    IconBase = OpenLibrary("icon.library", 33);
+    if (IconBase == NULL)
+        return;
+    olddir = CurrentDir(wa->wa_Lock);
+    dobj = GetDiskObject(wa->wa_Name);
+    CurrentDir(olddir);
+    if (dobj != NULL) {
+        tt = (CONST_STRPTR *) dobj->do_ToolTypes;
+        val = FindToolType(tt, "DEBUG");
+        if (val != NULL) {
+            if (MatchToolValue(val, "SERIAL")) {
+                *output_flag = 2;
+            } else {
+                wb_con = Open("CON:0/20/640/200/becfs/AUTO/CLOSE/WAIT",
+                              MODE_NEWFILE);
+                if (wb_con != 0) {
+                    wb_old_output = SelectOutput(wb_con);
+                    *output_flag = 1;
+                }
+            }
+        }
+        if (FindToolType(tt, "TIMELIMIT") != NULL)
+            runtime_max = 240;
+        FreeDiskObject(dobj);
+    }
+    CloseLibrary(IconBase);
+    IconBase = NULL;
+}
+#endif
+
+#ifndef ROMFS
+/*
+ * instance_claim
+ * --------------
+ * Adds the public becfs port, unless another becfs already added it.
+ * In that case, CTRL-C is sent to that becfs to make it shut down.
+ *
+ * Returns 0 if this becfs should run, or 1 if another becfs was signaled.
+ */
+static int
+instance_claim(void)
+{
+    struct MsgPort *port;
+
+    Forbid();  // No other becfs may add or remove its port in between
+    port = FindPort(BECFS_PORT_NAME);
+    if (port != NULL) {
+        Signal(port->mp_SigTask, SIGBREAKF_CTRL_C);
+        Permit();
+        return (1);
+    }
+    instance_port.mp_Node.ln_Name = BECFS_PORT_NAME;
+    instance_port.mp_Node.ln_Type = NT_MSGPORT;
+    instance_port.mp_Flags        = PA_IGNORE;
+    instance_port.mp_SigTask      = FindTask(NULL);
+    AddPort(&instance_port);  // Also initializes mp_MsgList
+    Permit();
+    return (0);
+}
+
+/*
+ * instance_release
+ * ----------------
+ * Removes the public becfs port, if this becfs added it.
+ */
+static void
+instance_release(void)
+{
+    if (instance_port.mp_Node.ln_Name != NULL) {
+        RemPort(&instance_port);
+        instance_port.mp_Node.ln_Name = NULL;
+    }
+}
+#endif
+
 int
 main(int argc, char *argv[])
 {
     int arg;
     int rc = 0;
     uint8_t output_flag = 0;
+#ifndef ROMFS
+    if (argc == 0)
+        flag_output = 0;  // Workbench start: Output() is NULL
+#endif
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Warray-bounds="
     SysBase = *(struct ExecBase **)4;
@@ -290,6 +416,13 @@ main(int argc, char *argv[])
         printf("Failed to open %s\n", DOSNAME);
         return (1);
     }
+
+#ifndef ROMFS
+    if (argc == 0) {
+        /* Started from Workbench: argv is the WBStartup message */
+        wb_tooltypes((struct WBStartup *) argv, &output_flag);
+    }
+#endif
 
     for (arg = 1; arg < argc; arg++) {
         const char *ptr = argv[arg];
@@ -317,6 +450,8 @@ show_usage:
                                "-h - display this help text\n"
                                "-t - limit runtime to 240 seconds\n"
                                "-v - show becfs version\n"
+                               "Running becfs again stops the running "
+                               "becfs.\n"
                                "");
                         rc = 1;
                         goto go_exit;
@@ -327,6 +462,13 @@ show_usage:
             goto show_usage;
         }
     }
+#ifndef ROMFS
+    /* Before flag_output is set, so this is shown from the CLI even with -q */
+    if (instance_claim() != 0) {
+        printf("becfs: signaled the running becfs to exit\n");
+        goto go_exit;
+    }
+#endif
     flag_output = output_flag;
     printf("\n%s\n", version + 7);
 
@@ -395,6 +537,13 @@ go_exit:
 #endif
     volume_events_close();
     bf_file_exit();
+#ifndef ROMFS
+    instance_release();
+    if (wb_con != 0) {
+        SelectOutput(wb_old_output);
+        Close(wb_con);  // CON: keeps the window until the user closes it
+    }
+#endif
     CloseLibrary((struct Library *)DOSBase);
     return (rc);
 }
