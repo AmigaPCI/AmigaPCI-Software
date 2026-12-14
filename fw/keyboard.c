@@ -2154,6 +2154,13 @@ exti9_5_isr(void)
  * port back to input about 15 usec after sending the request's last
  * byte. The Amiga may select a slower rate (BEC_CMD_KBD_RATE) if it sees
  * too many errors.
+ *
+ * A 68000 A500 (2026-12-13) needs the reduced rate (bit errors at the
+ * standard rate), and takes about 50 usec after the request's last bit to
+ * switch its serial port back to input: it must also wait about two bit
+ * times after the CIA reports the last byte sent, or the BEC misses the
+ * last bit. A 50 usec lead lost the first bits of replies sent from the
+ * fast path (BEC_CMD_NOP), so the slower rates use a longer lead.
  */
 static const struct {
     uint setup_ns;
@@ -2162,8 +2169,8 @@ static const struct {
     uint lead_ns;
 } kbd_msg_rates[] = {
     {  1000,  1000,  4000, 50000 },  // BKR_RATE_STANDARD  (167 kbps)
-    {  1000,  2000,  6000, 50000 },  // BKR_RATE_REDUCED   (111 kbps)
-    { 19000, 20000, 10000, 50000 },  // BKR_RATE_LEGACY    (20 kbps)
+    {  1000,  2000,  6000, 150000 }, // BKR_RATE_REDUCED   (111 kbps)
+    { 19000, 20000, 10000, 150000 }, // BKR_RATE_LEGACY    (20 kbps)
 };
 static uint kbd_msg_setup_ns = 1000;
 static uint kbd_msg_low_ns   = 1000;

@@ -429,21 +429,24 @@ send_rtc_cmd(uint8_t cmd, void *arg, uint16_t arglen,
  * A per-byte (or per-block) handshake from the Amiga in the BEC reply
  * protocol would be needed for that.
  */
+/*
+ * wait_cia_txbuf() waits for the CIA to finish sending a byte. It is a
+ * tight poll of the ICR, with a timeout counted in polls: the next byte
+ * can't be written until this notices, so time spent reading a timer here
+ * slows every message. Each poll is a CIA access, which takes at least one
+ * E clock (1.4 usec) on any CPU, so KBD_TX_POLLS is at least 84 ms (a
+ * byte should take about 45 usec).
+ */
+#define KBD_TX_POLLS 60000
+
 static uint
 wait_cia_txbuf(void)
 {
-    uint timeout = 0;
-    uint16_t last_tick = cia_ticks();
+    uint polls = KBD_TX_POLLS;
     while ((*CIAA_ICR & CIA_ICR_SP) == 0) {
-        uint16_t now_tick = cia_ticks();
-        uint16_t diff = last_tick - now_tick;
-        last_tick = now_tick;
-        if (diff < 0x8000) {
-            timeout += diff;
-            if (timeout >= 60000) {  // Should take about 35 usec
-                printf("t", diff);
-                return (1);
-            }
+        if (--polls == 0) {
+            printf("t");
+            return (1);
         }
     }
     return (0);
@@ -457,7 +460,8 @@ send_kbd_byte(uint8_t data)
 }
 
 /*
- * Timeouts for reply bytes, in CIA ticks (about 1.4 usec each).
+ * Timeout for the first byte of a reply, in CIA ticks (about 1.4 usec
+ * each).
  * The first byte of a reply may take as long as the BEC needs to do the
  * work (bec_rx_timeout is extended by becfs). The BEC sends the rest of a
  * reply back to back, so a long gap after the first byte means it is not
@@ -466,15 +470,37 @@ send_kbd_byte(uint8_t data)
  * with interrupts disabled would hang the Amiga.
  */
 #define KBD_FIRST_BYTE_TIMEOUT() ((200 + bec_rx_timeout) << 10)  // ~200 ms+
-#define KBD_NEXT_BYTE_TIMEOUT    (20 << 10)                      // ~28 ms
 
 static uint
 get_kbd_byte_timeout(uint8_t *data, uint timeout)
 {
-    uint16_t last_tick = cia_ticks();
+    uint16_t last_tick;
+
+    /*
+     * Poll for the byte first, then start the timeout: the CIA has only
+     * one byte of receive buffer, and the BEC may send the bytes of a
+     * reply back to back, so the next byte must be read within one byte
+     * time (48 usec at the standard rate). A 68000 is too slow to also
+     * read the timer (3 CIA accesses) on every poll.
+     */
+    for (uint n = 0; n < 8; n++) {
+        if (*CIAA_ICR & CIA_ICR_SP) {
+            *data = *CIAA_SDR;
+            return (0);
+        }
+    }
+    last_tick = cia_ticks();
     while (1) {
-        uint16_t now_tick = cia_ticks();
-        uint16_t diff = last_tick - now_tick;  // CIA timer counts down
+        uint16_t now_tick;
+        uint16_t diff;
+        for (uint n = 0; n < 8; n++) {
+            if (*CIAA_ICR & CIA_ICR_SP) {
+                *data = *CIAA_SDR;
+                return (0);
+            }
+        }
+        now_tick = cia_ticks();
+        diff = last_tick - now_tick;  // CIA timer counts down
         last_tick = now_tick;
         if (diff < 0x8000) {
             if (timeout > diff)
@@ -482,17 +508,28 @@ get_kbd_byte_timeout(uint8_t *data, uint timeout)
             else
                 return (1);
         }
-        if (*CIAA_ICR & CIA_ICR_SP) {
-            *data = *CIAA_SDR;
-            return (0);
-        }
     }
 }
 
-static uint
+/*
+ * get_kbd_byte() gets the next byte of a reply. The BEC may send the
+ * bytes back to back, and the CIA holds only one received byte, so this
+ * must be quick on a 68000 (running from chip RAM, slowed by DMA): it is
+ * inline, and its timeout is a count of ICR polls instead of timer reads.
+ * Each poll is a CIA access, which takes at least one E clock (1.4 usec)
+ * on any CPU, so KBD_NEXT_BYTE_POLLS is at least 28 ms.
+ */
+#define KBD_NEXT_BYTE_POLLS 20000
+
+static inline __attribute__((always_inline)) uint
 get_kbd_byte(uint8_t *data)
 {
-    return (get_kbd_byte_timeout(data, KBD_NEXT_BYTE_TIMEOUT));
+    uint polls = KBD_NEXT_BYTE_POLLS;
+    while ((*CIAA_ICR & CIA_ICR_SP) == 0)
+        if (--polls == 0)
+            return (1);
+    *data = *CIAA_SDR;
+    return (0);
 }
 
 /*
@@ -526,21 +563,43 @@ send_kbd_cmd(uint8_t cmd, void *arg, uint16_t arglen,
     uint8_t data1;
     uint8_t data2;
     uint8_t data3;
-    uint8_t got_magic[2];
+    uint8_t got_magic[2] = { 0, 0 };
     uint32_t got_crc = 0;
-    uint32_t calc_crc;
+    uint32_t calc_crc = 0;
     uint16_t msglen = 0;
     uint     receive_good = 0;
+
+    /*
+     * Compute the CRC before sending: on a 68000, the CRC of a large
+     * message takes several milliseconds, and a gap that long between
+     * bytes makes the BEC drop the partial message (no reply).
+     */
+    uint32_t crc;
+    crc = crc32(0, &cmd, 1);
+    crc = crc32(crc, &arglen, 2);
+    crc = crc32(crc, argbuf, arglen);
 
     Disable();
     uint8_t cra     = *CIAA_CRA;
     uint8_t ciatalo = *CIAA_TALO;
     uint8_t ciatahi = *CIAA_TAHI;
+
+    /*
+     * Stop timer A, in continuous mode, before writing its latch. The OS
+     * may leave timer A in one-shot mode (CRA 0x08), where writing TAHI
+     * also starts the timer. It then underflows almost at once, which
+     * clears CRA START, and that can happen after the CRA write below
+     * (it depends on CIA access timing: seen on a 68000 A500). Timer A
+     * would then stay stopped, so the first byte is never shifted out.
+     */
+    *CIAA_CRA  = 0;
     *CIAA_TALO = bec_kbd_tx_div;  // 1 = about 177 kbps (see bec_kbd_tx_div)
     *CIAA_TAHI = 0;
 
-    /* Set Serial port to output mode */
-    *CIAA_CRA = CIA_CRA_SPMOD | CIA_CRA_OUTMODE | CIA_CRA_START;
+    /* Set Serial port to output mode; load timer A from the latch */
+    *CIAA_CRA = CIA_CRA_SPMOD | CIA_CRA_OUTMODE | CIA_CRA_LOAD |
+                CIA_CRA_START;
+    (void) *CIAA_ICR;  // Drop any stale SP, so each SP below is a sent byte
 
     if ((send_kbd_byte(0xcd) == 0) &&
         (send_kbd_byte(0x68) == 0) &&
@@ -548,24 +607,45 @@ send_kbd_cmd(uint8_t cmd, void *arg, uint16_t arglen,
         (send_kbd_byte(arglen >> 8) == 0) &&
         (send_kbd_byte(arglen) == 0)) {
         uint     pos;
-        uint32_t crc;
         for (pos = 0; pos < arglen; pos++)
             if (send_kbd_byte(argbuf[pos]))
                 break;
-        crc = crc32(0, &cmd, 1);
-        crc = crc32(crc, &arglen, 2);
-        crc = crc32(crc, argbuf, arglen);
         if ((send_kbd_byte(crc >> 24) == 0) &&
             (send_kbd_byte(crc >> 16) == 0) &&
             (send_kbd_byte(crc >> 8) == 0) &&
             (send_kbd_byte(crc) == 0)) {
         }
     }
-    cia_spin(10);   // Wait for remaining byte to be sent (relative to TALO)
+    /*
+     * SP is set after the last bit of a byte is shifted out. Switch the
+     * serial port back to input as soon as possible after that: the BEC
+     * sends some replies (such as for BEC_CMD_NOP) only 50 usec after the
+     * request. A 68000 took about 135 usec here when this waited with
+     * cia_spin(10) and restored timer A first, which lost the start of
+     * those replies. SP is set before the final CNT edge, though:
+     * switching too soon (2.8 usec after SP) lost the last bit of about
+     * 1 in 30 large requests on a 68000. Wait about two bit times (a bit
+     * is 2 * (bec_kbd_tx_div + 1) E clocks), counted as CIA accesses,
+     * each of which takes at least one E clock.
+     */
+    for (uint n = 0; n < 8 * (bec_kbd_tx_div + 1); n++)
+        (void) *CIAA_CRA;
+    /*
+     * Receive the reply in input mode, even if keyboard.device had the
+     * serial port in output mode (its handshake, which drives KBDATA low)
+     * when this started. The original CRA is restored at the end.
+     */
+    *CIAA_CRA  = cra & ~CIA_CRA_SPMOD;
 
+    /*
+     * Drop the SP flag and data of the last byte sent: the SP flag may
+     * still be pending, which would make the last request byte appear to
+     * be the first byte of the reply.
+     */
+    (void) *CIAA_ICR;
+    (void) *CIAA_SDR;
     *CIAA_TALO = ciatalo;
     *CIAA_TAHI = ciatahi;
-    *CIAA_CRA  = cra;  // Restore Serial port
 
     /*
      * Attempt to receive message. No reply at all is BEC_STATUS_TIMEOUT
@@ -611,6 +691,21 @@ kbd_receive_fail:
     got_crc = (data0 << 24) | (data1 << 16) | (data2 << 8) | data3;
     receive_good = 1;
 
+    /*
+     * Check the CRC before enabling interrupts. A damaged header can give
+     * a shorter length than the BEC is sending: the rest of the reply must
+     * be dropped here, or keyboard.device would take it as keystrokes
+     * (which may include a reset), and its handshake (KBDATA low) would
+     * damage the reply and the following messages.
+     */
+    if (msglen <= replymax) {
+        calc_crc = crc32(0, &status, 1);
+        calc_crc = crc32(calc_crc, &msglen, 2);
+        calc_crc = crc32(calc_crc, replybuf, msglen);
+        if (calc_crc != got_crc)
+            kbd_drain();
+    }
+
 kbd_receive_end:
     *CIAA_CRA = cra;  // Restore Serial port
     cia_spin(100);
@@ -621,9 +716,6 @@ kbd_receive_end:
     if (receive_good) {
         if (msglen > replymax)
             return (BEC_STATUS_REPLYLEN);  // Truncated: can't check CRC
-        calc_crc = crc32(0, &status, 1);
-        calc_crc = crc32(calc_crc, &msglen, 2);
-        calc_crc = crc32(calc_crc, replybuf, msglen);
         if (calc_crc != got_crc) {
             printf("CRC %08x != expected %08x\n", calc_crc, got_crc);
             status = BEC_STATUS_REPLYCRC;
@@ -638,7 +730,8 @@ kbd_receive_end:
 
 #define KBD_ERR_LIMIT 40
 static uint16_t kbd_rx_score;
-static void kbd_rate_check(uint rc);
+static void kbd_rate_check(uint rc, uint arglen, uint replylen);
+static uint8_t kbd_rx_reduced;  // BEC was asked for BKR_RATE_REDUCED
 
 static uint8_t
 determine_msg_interface(void)
@@ -650,6 +743,30 @@ determine_msg_interface(void)
     rc = send_rtc_cmd(BEC_CMD_NOP, NULL, 0, NULL, 0, &replylen);
     if (rc == 0)
         return (BEC_MSG_INTERFACE_RTC);
+
+    /*
+     * A 68000 or 68010 can't receive replies at the standard rate (bit
+     * errors seen on an A500), so on one, ask for the reduced rate in the
+     * first message. Its reply comes from the BEC's slow path, which
+     * gives the CPU time to switch to receive. Current BEC firmware
+     * replies at the new rate; older firmware replied at the old rate,
+     * so the request is re-sent if the reply is damaged (harmless).
+     * Older firmware (no rate change) and the BEC firmware updater
+     * reply UNKCMD.
+     */
+    if ((SysBase->AttnFlags & AFF_68020) == 0) {
+        uint8_t rate = BKR_RATE_REDUCED;
+        uint    tries;
+        for (tries = 0; tries < 4; tries++) {
+            rc = send_kbd_cmd(BEC_CMD_KBD_RATE, &rate, 1, NULL, 0, &replylen);
+            if ((rc == BEC_STATUS_OK) || (rc == BEC_STATUS_UNKCMD)) {
+                kbd_rx_reduced = 1;
+                return (BEC_MSG_INTERFACE_KBD);
+            }
+            if (rc == BEC_STATUS_TIMEOUT)
+                break;  // No BEC on the keyboard interface
+        }
+    }
 
     /* Attempt message through keyboard */
     rc = send_kbd_cmd(BEC_CMD_NOP, NULL, 0, NULL, 0, &replylen);
@@ -663,7 +780,7 @@ determine_msg_interface(void)
         if (flag_debug)
             printf("BEC keyboard interface: reply error %u at detection\n", rc);
         kbd_rx_score = KBD_ERR_LIMIT;
-        kbd_rate_check(rc);
+        kbd_rate_check(rc, 0, 0);
         return (BEC_MSG_INTERFACE_KBD);
     }
 
@@ -713,11 +830,16 @@ bec_msg_lock(void)
  * direction sees too many errors, it backs off to the next slower rate
  * (bec_kbd_tx_div 2, or BKR_RATE_REDUCED) for the rest of this program's
  * run. Errors are scored: each adds KBD_ERR_COST (or KBD_LOST_COST for a
- * lost request), and each good message subtracts 1. The limit is reached
- * by about 5 damaged messages in quick succession or a sustained rate of
- * more than about 1 in 8; or by 2 lost requests in quick succession or a
- * sustained rate of more than about 1 in 32. A lost request is costly:
- * the Amiga waits for the reply until it times out.
+ * lost request), and each good message subtracts 1. Only messages with at
+ * least KBD_GOOD_MIN bytes of data in that direction count as good: most
+ * errors are in large messages, and small ones (such as BEC_CMD_UPTIME,
+ * which bec sends between others) would otherwise hide a steady error
+ * rate (an A3000 saw 1 in 6 damaged 256-byte replies at the standard
+ * rate, and none at the reduced rate). The limit is reached by about 5
+ * damaged messages in quick succession or a sustained rate of more than
+ * about 1 in 8; or by 2 lost requests in quick succession or a sustained
+ * rate of more than about 1 in 32. A lost request is costly: the Amiga
+ * waits for the reply until it times out.
  *
  * Errors are attributed to a direction by their status:
  *   Amiga to BEC: BEC_STATUS_CRC (the BEC got a damaged request) and
@@ -727,29 +849,29 @@ bec_msg_lock(void)
  * These status values never come from the BEC itself.
  */
 #define KBD_ERR_COST  8
+#define KBD_GOOD_MIN  64
 #define KBD_LOST_COST 32
 
 static uint16_t kbd_tx_score;
-static uint8_t  kbd_rx_reduced;  // BEC was asked for BKR_RATE_REDUCED
 
 static void
-kbd_score(uint16_t *score, uint error)
+kbd_score(uint16_t *score, uint error, uint len)
 {
     if (error)
         *score += error;
-    else if (*score > 0)
+    else if ((*score > 0) && (len >= KBD_GOOD_MIN))
         (*score)--;
 }
 
 static void
-kbd_rate_check(uint rc)
+kbd_rate_check(uint rc, uint arglen, uint replylen)
 {
     int tx_err = (rc == BEC_STATUS_CRC) || (rc == BEC_STATUS_TIMEOUT);
     int rx_err = (rc == BEC_STATUS_REPLYCRC) || (rc == BEC_STATUS_BADMAGIC);
 
     kbd_score(&kbd_tx_score, (rc == BEC_STATUS_TIMEOUT) ? KBD_LOST_COST :
-                             tx_err ? KBD_ERR_COST : 0);
-    kbd_score(&kbd_rx_score, rx_err ? KBD_ERR_COST : 0);
+                             tx_err ? KBD_ERR_COST : 0, arglen);
+    kbd_score(&kbd_rx_score, rx_err ? KBD_ERR_COST : 0, replylen);
     if ((tx_err || rx_err) && (flag_debug > 1))
         printf("BEC keyboard %s error %u (score tx %u rx %u)\n",
                tx_err ? "send" : "reply", rc, kbd_tx_score, kbd_rx_score);
@@ -769,8 +891,9 @@ kbd_rate_check(uint rc)
         if (flag_debug)
             printf("BEC keyboard reply errors: requesting reduced rate\n");
         /*
-         * The BEC switches after replying, at the old rate, so the reply
-         * may itself be lost. Sending the request again is harmless.
+         * Older BEC firmware switches after replying, at the old rate,
+         * so the reply may itself be lost. Sending the request again is
+         * harmless.
          */
         for (tries = 0; tries < 4; tries++) {
             uint rc2 = send_kbd_cmd(BEC_CMD_KBD_RATE, &rate, 1, NULL, 0,
@@ -787,6 +910,10 @@ send_cmd(uint8_t cmd, void *arg, uint16_t arglen,
 {
     struct SignalSemaphore *sem = bec_msg_lock();
     uint rc;
+    uint rlen = 0;
+
+    if (replyalen == NULL)
+        replyalen = &rlen;
 
     if (sem != NULL)
         ObtainSemaphore(sem);
@@ -795,8 +922,9 @@ send_cmd(uint8_t cmd, void *arg, uint16_t arglen,
 
     switch (bec_msg_interface) {
         case BEC_MSG_INTERFACE_KBD:
+            *replyalen = 0;
             rc = send_kbd_cmd(cmd, arg, arglen, reply, replymax, replyalen);
-            kbd_rate_check(rc);
+            kbd_rate_check(rc, arglen, *replyalen);
             break;
         case BEC_MSG_INTERFACE_RTC:
             rc = send_rtc_cmd(cmd, arg, arglen, reply, replymax, replyalen);

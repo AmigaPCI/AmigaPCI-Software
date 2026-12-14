@@ -645,10 +645,13 @@ bad_arg:
                 msg_reply(BEC_STATUS_BADARG, 0, NULL, 0, NULL);
                 break;
             }
-            /* Reply at the current rate, then change it */
-            msg_reply(BEC_STATUS_OK, 0, NULL, 0, NULL);
-            msg_reply_wait();
+            /*
+             * Change the rate before replying, so that the reply is
+             * already at the new rate (an Amiga which asks for a slower
+             * rate may not be able to receive at the current one).
+             */
             (void) keyboard_set_msg_rate(rate);
+            msg_reply(BEC_STATUS_OK, 0, NULL, 0, NULL);
             break;
         }
         case BEC_CMD_FW_READ: {

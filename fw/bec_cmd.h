@@ -296,8 +296,9 @@ typedef struct {
  *
  * The request is a byte which selects the bit rate of BEC message replies
  * sent over the Amiga keyboard interface (not keystrokes). The reply is
- * sent at the previous rate; the new rate applies to the next reply. The
- * Amiga selects a slower rate if it sees too many reply errors.
+ * sent at the new rate (firmware before 2026-12-14 replied at the previous
+ * rate). The Amiga selects a slower rate if it sees too many reply errors,
+ * and a 68000 Amiga requests BKR_RATE_REDUCED in its first message.
  */
 #define BKR_RATE_STANDARD   0x00    // About 167 kbps (the default)
 #define BKR_RATE_REDUCED    0x01    // About 111 kbps

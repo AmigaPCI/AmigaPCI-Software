@@ -67,6 +67,23 @@ const struct Resident resident = {
     rom_main               // rt_Init - pointer to init code
 };
 
+/*
+ * call_a4() calls fn(arg) with a4 set to the specified globals pointer,
+ * preserving the caller's a4. Returns fn()'s return value.
+ */
+__asm("    .text\n"
+      "    .globl _call_a4\n"
+      "_call_a4:\n"
+      "    move.l  a4,-(sp)\n"
+      "    move.l  8(sp),a4\n"       // globals
+      "    move.l  16(sp),-(sp)\n"   // arg
+      "    move.l  16(sp),a0\n"      // fn
+      "    jsr     (a0)\n"
+      "    addq.l  #4,sp\n"
+      "    move.l  (sp)+,a4\n"
+      "    rts\n");
+int call_a4(void *globals, int (*fn)(void *arg), void *arg);
+
 const char BecfsRomID[] = "becfsrom "VERSION" ("BUILD_DATE")\r\n";
 
 typedef unsigned int uint;
@@ -122,6 +139,27 @@ call_main(void)
     return (main(ARRAY_SIZE(args), args));
 }
 
+/*
+ * rom_process_main
+ * ----------------
+ * becfs main() for the process started by rom_task_entry().
+ * Called with a4 pointing at the globals.
+ */
+static int
+rom_process_main(void *arg)
+{
+    extern struct Library * __UtilityBase;
+
+    /* The global SysBase in the new globals is not yet set */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds="
+    SysBase = *(struct ExecBase **)4UL;
+#pragma GCC diagnostic pop
+    __UtilityBase = OpenLibrary(UTILITYNAME, 0);
+    (void) arg;
+    return (call_main());
+}
+
 int __regargs
 rom_process_entry(void)
 {
@@ -141,14 +179,12 @@ rom_process_entry(void)
     if (globals == NULL)
         return (0);
 
-    /* Got globals pointer */
-    __asm("move.l %0,a4" :: "r" (globals));
-
-    /* Globals are now available */
-    extern struct Library * __UtilityBase;
-    __UtilityBase = OpenLibrary(UTILITYNAME, 0);
-
-    rc = call_main();
+    /*
+     * call_a4() sets a4 to the globals pointer and restores it after.
+     * Don't load a4 with inline asm here: gcc 16 treats a4 as fixed
+     * with -fbaserel, so it would not save and restore it for the caller.
+     */
+    rc = call_a4(globals, rom_process_main, NULL);
     Forbid();
     return (rc);
 }
@@ -185,7 +221,7 @@ globals_alloc(struct ExecBase *SysBase)
 /*
  * rom_task_entry
  * --------------
- * Task which starts the becfs process. CreateNewProcTags() crashes the
+ * Task which starts the becfs process. CreateNewProc() crashes the
  * caller if called directly from rom_main() (see KickSmash fs_rom.c).
  */
 int
@@ -199,11 +235,14 @@ rom_task_entry(void)
 #pragma GCC diagnostic ignored "-Warray-bounds="
     struct ExecBase *SysBase = *(struct ExecBase **)4UL;
 #pragma GCC diagnostic pop
-    __asm("movem.l d0-d7/a0-a6,-(sp)");
 
+    /*
+     * Don't save registers here with inline asm (movem to the stack):
+     * gcc addresses locals relative to sp. A task entry need not preserve
+     * registers.
+     */
     task = FindTask(NULL);
-    globals = task->tc_UserData;
-    __asm("move.l %0,a4" :: "r" (globals));   // Point a4 at globals
+    globals = task->tc_UserData;  // Passed to rom_process_entry()
 
     DOSBase = (struct DosLibrary *) OpenLibrary(DOSNAME, 34);
     if (DOSBase == NULL) {
@@ -211,22 +250,30 @@ rom_task_entry(void)
         goto task_entry_fail;
     }
 
-    child = CreateNewProcTags(NP_Entry, (ULONG) rom_process_entry,
-                              NP_Name, (ULONG) "becfs",
-                              NP_StackSize, 8192,
-                              NP_Priority, -1,
-                              NP_CloseInput, FALSE,
-                              NP_CloseOutput, FALSE,
-                              NP_CopyVars, FALSE,
-                              NP_ExitData, (ULONG) globals,
-                              TAG_END);
+    /*
+     * Use CreateNewProc() with a tag array, not CreateNewProcTags(): gcc 16
+     * inline/dos.h implements the varargs call with a file-scope helper
+     * function which uses the global DOSBase (a4-relative), not the local
+     * DOSBase opened above.
+     */
+    struct TagItem tags[] = {
+        { NP_Entry,       (ULONG) rom_process_entry },
+        { NP_Name,        (ULONG) "becfs" },
+        { NP_StackSize,   8192 },
+        { NP_Priority,    (ULONG) -1 },
+        { NP_CloseInput,  FALSE },
+        { NP_CloseOutput, FALSE },
+        { NP_CopyVars,    FALSE },
+        { NP_ExitData,    (ULONG) globals },
+        { TAG_END,        0 },
+    };
+    child = CreateNewProc(tags);
 
     CloseLibrary((struct Library *)DOSBase);
     if (child == NULL)
         dputs("Failed to start becfs process\n");
 
 task_entry_fail:
-    __asm("movem.l (sp)+,d0-d7/a0-a6");
     return (0);
 }
 
@@ -244,7 +291,12 @@ rom_main(struct ExecBase *SysBase asm("a6"))
 
     if ((globals = globals_alloc(SysBase)) == NULL)
         return;
-    __asm("move.l %0,a4" :: "r" (globals));
+
+    /*
+     * Don't load a4 with globals here: they are not needed, and gcc 16
+     * (-fbaserel) does not save a4 for the caller, so changing it crashes
+     * the system after this module's init returns.
+     */
 
     task = my_CreateTask("becfs", 10, rom_task_entry, 4096, globals);
     if (task == NULL)

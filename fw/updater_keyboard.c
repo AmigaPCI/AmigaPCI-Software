@@ -200,6 +200,11 @@ keyboard_reply_msg(void)
     uint mask;
 
     exti_disable_request(EXTI9);
+    /*
+     * Give the Amiga time to switch its serial port to input after its
+     * request: a 68000 needs more than 50 usec (see keyboard.c).
+     */
+    timer_delay_usec(150);
     for (pos = 0; pos < bec_msg_out_max; pos++) {
         uint8_t code = bec_msg_outbuf[pos];
         for (mask = 0x80; mask != 0; mask >>= 1) {
