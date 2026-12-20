@@ -313,26 +313,53 @@ timer_watch(void)
 static rc_t
 cmd_time_set(int argc, char * const *argv)
 {
-    int arg;
-    for (arg = 1; arg < argc; arg++) {
-        uint year, mon, day;
-        uint hour, min, sec;
-        uint ch;
+    int    arg;
+    uint   year = 0, mon = 0, day = 0;
+    uint   hour = 0, min = 0, sec = 0;
+    uint   ch;
+    bool_t have_date = FALSE;
+    bool_t have_time = FALSE;
 
+    for (arg = 1; arg < argc; arg++) {
+        uint y, mo, d, h, mi, s;
+        /*
+         * Parse into temporaries and commit only on a full match.  The date
+         * sscanf below reads the leading number before it can fail on the
+         * time separator, so parsing "hh:mm:ss" directly into year/mon/day
+         * would clobber a previously parsed date with the hour.
+         */
         if (sscanf(argv[arg], "%u%1[-/]%u%1[-/]%u",
-                   &year, &ch, &mon, &ch, &day) == 5) {
-            rtc_allow_writes(TRUE);
-            rtc_set_date(year, mon, day, 0);
-            rtc_allow_writes(FALSE);
-        } else if (sscanf(argv[arg], "%u:%u:%u", &hour, &min, &sec) == 3) {
-            rtc_allow_writes(TRUE);
-            rtc_set_time(hour, min, sec, 0, 0);
-            rtc_allow_writes(FALSE);
+                   &y, &ch, &mo, &ch, &d) == 5) {
+            year = y;
+            mon  = mo;
+            day  = d;
+            have_date = TRUE;
+        } else if (sscanf(argv[arg], "%u:%u:%u", &h, &mi, &s) == 3) {
+            hour = h;
+            min  = mi;
+            sec  = s;
+            have_time = TRUE;
         } else {
             printf("Unknown time set argument %s\n", argv[arg]);
             return (RC_BAD_PARAM);
         }
     }
+
+    /*
+     * When both date and time are supplied, apply them together in a single
+     * RTC initialization cycle.  Setting the date and then the time in two
+     * separate cycles (as this used to do) can cause the first update to be
+     * lost -- see the comment on rtc_set_datetime().
+     */
+    rtc_allow_writes(TRUE);
+    if (have_date && have_time)
+        rtc_set_datetime(year, mon, day, hour, min, sec);
+    else if (have_date)
+        rtc_set_date(year, mon, day, 0);
+    else if (have_time)
+        rtc_set_time(hour, min, sec, 0, 0);
+    rtc_allow_writes(FALSE);
+
     rtc_print(1, 1);
 
     return (RC_SUCCESS);

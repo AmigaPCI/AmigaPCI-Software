@@ -565,8 +565,27 @@ rtc_clock_config(uint clk_source, uint *prediv_async, uint *prediv_sync)
         dr = RTC_DR;
         dprintf(DF_RTC, "tr=%06lx dr=%06lx\n", tr, dr);
         rcc_backupdomain_reset();
-        RCC_BDCR = clk_source;       // Select RTC clock source
-        RCC_BDCR |= RCC_BDCR_RTCEN;  // Enable RTC
+
+        /*
+         * The backup domain reset just turned off the LSE oscillator (LSEON
+         * lives in the backup domain), so it must be restarted before it can
+         * be selected as the RTC clock source.  HSE and LSI live outside the
+         * backup domain and are unaffected by the reset.
+         */
+        if (clk_source == RCC_BDCR_RTCSEL_LSE) {
+            rcc_osc_on(RCC_LSE);
+            if (wait_for_osc_ready(RCC_LSE))
+                printf("RTC LSE clock failed to come ready\n");
+        }
+
+        /*
+         * Select the RTC clock source.  clk_source must be shifted into the
+         * RTCSEL field; writing it unshifted would land on LSEON/LSERDY and
+         * leave RTCSEL = 0 (no clock), which stops the calendar and causes
+         * "RTC RSF timeout" on every read.
+         */
+        RCC_BDCR |= (clk_source << RCC_BDCR_RTCSEL_SHIFT) |  // RTC clock source
+                    RCC_BDCR_RTCEN;                          // Enable RTC
         rtc_allow_writes(TRUE);
         RTC_TR = tr;
         RTC_DR = dr;
