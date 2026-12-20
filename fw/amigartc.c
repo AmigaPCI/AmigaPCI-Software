@@ -568,7 +568,8 @@ amigartc_copy_time_rp5c01_to_stm32(void)
 
     rtc_allow_writes(TRUE);
     rtc_set_date(year, month, day, dow);
-    rtc_set_time(hour, minute, second, am_pm, hour_24);
+    /* rtc_set_time() takes (hour, min, sec, is_24hour, ampm) */
+    rtc_set_time(hour, minute, second, hour_24, am_pm);
     rtc_allow_writes(FALSE);
 
     RTC_BKPXR(1) = rtc_data[1][2] |
@@ -593,8 +594,9 @@ amigartc_copy_time_stm32_to_rp5c01(void)
     uint month    = rtc_bcd_to_binary((dr >> 8) & 0x1f);
     uint year     = rtc_bcd_to_binary(dr >> 16);
     uint dow      = (dr >> 13) & 7;
-    uint hour_24  = (RTC_CR & RTC_CR_FMT) ? 1 : 0;
-    uint am_pm    = ((dr >> 22) & 1) << 1;  // Shift left for BIT(1) position
+    /* RTC_CR_FMT set = 12-hour (AM/PM) format, clear = 24-hour format */
+    uint hour_24  = (RTC_CR & RTC_CR_FMT) ? 0 : 1;
+    uint am_pm    = ((tr >> 22) & 1) << 1;  // PM flag (RTC_TR bit 22) into BIT(1)
     uint leap_c;
 
     if (year >= 70)
