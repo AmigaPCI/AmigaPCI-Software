@@ -201,7 +201,6 @@ void
 reset_cpu(void)
 {
     persist.sp_reset_magic = 0;
-    persist.sp_kbd_sync = amiga_keyboard_has_sync;
     SCS_DEMCR &= ~SCS_DEMCR_VC_CORERESET;  // Clear debugger reset capture
     scb_reset_system();
 }
@@ -221,7 +220,6 @@ void
 reset_update(void)
 {
     persist.sp_reset_magic = RESET_TO_UPDATER_MAGIC;
-    persist.sp_kbd_sync = amiga_keyboard_has_sync;
     SCS_DEMCR &= ~SCS_DEMCR_VC_CORERESET;  // Clear debugger reset capture
     scb_reset_system();
 }

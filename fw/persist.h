@@ -27,7 +27,8 @@ typedef struct {
     uint32_t sp_reset_magic;   // Reset mode magic
     uint8_t  sp_board_type;    // Board type (from config struct)
     uint8_t  sp_board_rev;     // Board revision (from config struct)
-    uint8_t  sp_kbd_sync;      // Assume keyboard is already in sync
+    uint8_t  sp_kbd_sync;      // Deprecated/unused (do not assume kbd sync
+                               // across a reset; see keyboard_init())
     uint8_t  sp_unused[109];   // Unused values (0x00)
 } sram_persist_t;
 

@@ -2460,11 +2460,6 @@ keyboard_init(void)
     nvic_set_priority(NVIC_EXTI9_5_IRQ, 0x00);
     nvic_enable_irq(NVIC_EXTI9_5_IRQ);
 
-    if (persist.sp_kbd_sync) {
-        amiga_keyboard_has_sync = 1;
-        amiga_keyboard_sent_wake = 1;
-        persist.sp_kbd_sync = 0;
-    }
 #if 0
     printf("BND KBCLK_IN=%x KBCLK_OUT=%x KBDAT_IN=%x KBDAT_OUT=%x\n",
            BND_IO(KBCLK_PORT + GPIO_IDR_OFFSET, low_bit(KBCLK_PIN)),
