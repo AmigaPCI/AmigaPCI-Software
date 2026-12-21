@@ -94,6 +94,11 @@ struct fhandle {
     DIR       *dir;         // Open directory
     mtpfile_t *mf;          // Open file (MTP volume)
     mtpdir_t  *md;          // Open directory (MTP volume)
+    /* Sequential read-ahead for FatFS files (fil). See vfil_read(). */
+    uint8_t   *ra_buf;      // Read-ahead buffer, or NULL
+    FSIZE_t    ra_start;    // File offset of ra_buf[0]
+    uint32_t   ra_len;      // Valid bytes held in ra_buf
+    FSIZE_t    ra_fpos;     // Logical file position (next byte to read)
 };
 
 #define FH_ISFILE(fh) (((fh)->fil != NULL) || ((fh)->mf != NULL))
@@ -450,6 +455,7 @@ fh_free(fhandle_t *fh)
     }
     free(fh->fil);
     free(fh->dir);
+    free(fh->ra_buf);
     if (fh->mf != NULL)
         (void) fs_mtp_close(fh->mf);
     fs_mtp_closedir(fh->md);
@@ -753,28 +759,118 @@ vfil_open(fhandle_t *fh, int vol, const char *fpath, BYTE fmode)
     return (fr);
 }
 
+/*
+ * FatFS sequential read-ahead
+ * ---------------------------
+ * File reads from the Amiga arrive as a stream of sequential fixed-size
+ * requests (up to BF_RW_MAX each). Serving each one with its own f_read()
+ * pays the USB-MSC and FatFS per-call overhead on every request. vfil_read()
+ * instead fills a larger buffer (RA_SIZE) with one f_read() and serves later
+ * requests from it, so one disk access covers several Amiga reads.
+ *
+ * While buffered data is held, the FatFS file pointer sits ahead of the
+ * logical read position (ra_fpos), at the end of the buffer. Any operation
+ * that uses the pointer directly (write, seek, tell, truncate) must first
+ * call ra_resync() to bring it back. Only FatFS files (fh->fil) use this;
+ * MTP files (fh->mf) have their own read-ahead in fs_mtp.
+ */
+#define RA_SIZE 4096  // FatFS read-ahead buffer size (bytes)
+#define RA_ENABLE 1   // 0 = direct f_read() per request (A/B baseline)
+
+static void
+ra_resync(fhandle_t *fh)
+{
+    if ((fh->fil != NULL) && (fh->ra_len != 0)) {
+        if (fh->ra_fpos != fh->ra_start + fh->ra_len)
+            (void) f_lseek(fh->fil, fh->ra_fpos);
+        fh->ra_len = 0;
+    }
+}
+
 static FRESULT
 vfil_read(fhandle_t *fh, void *buf, UINT len, UINT *got)
 {
+    uint8_t *out = buf;
+
+    *got = 0;
     if (fh->mf != NULL)
         return (fs_mtp_read(fh->mf, buf, len, got));
-    return (f_read(fh->fil, buf, len, got));
+
+#if !RA_ENABLE
+    {
+        /* Read-ahead disabled: one f_read() per request. Keep ra_fpos in
+         * step with the FatFS pointer so vfil_tell()/ra_resync() stay valid. */
+        FRESULT fr = f_read(fh->fil, buf, len, got);
+        fh->ra_fpos = f_tell(fh->fil);
+        return (fr);
+    }
+#endif
+
+    if (fh->ra_buf == NULL) {
+        fh->ra_buf = malloc(RA_SIZE);
+        if (fh->ra_buf == NULL)  // No memory: fall back to a direct read
+            return (f_read(fh->fil, buf, len, got));
+    }
+
+    while (len > 0) {
+        if ((fh->ra_len != 0) && (fh->ra_fpos >= fh->ra_start) &&
+            (fh->ra_fpos < fh->ra_start + fh->ra_len)) {
+            /* Serve from the read-ahead buffer */
+            uint avail = (uint) (fh->ra_start + fh->ra_len - fh->ra_fpos);
+            uint n     = (avail < len) ? avail : len;
+            memcpy(out, fh->ra_buf + (uint) (fh->ra_fpos - fh->ra_start), n);
+            out         += n;
+            *got        += n;
+            fh->ra_fpos += n;
+            len         -= n;
+        } else {
+            /*
+             * Buffer empty or exhausted. The FatFS pointer is at ra_fpos
+             * here (in sync when ra_len==0, or left at the previous
+             * buffer's end, which equals ra_fpos once consumed), so refill
+             * from the current position.
+             */
+            UINT    rgot = 0;
+            FRESULT fr;
+
+            fh->ra_start = fh->ra_fpos;
+            fr = f_read(fh->fil, fh->ra_buf, RA_SIZE, &rgot);
+            if (fr != FR_OK) {
+                fh->ra_len = 0;
+                return (fr);
+            }
+            fh->ra_len = rgot;
+            if (rgot == 0)
+                break;  /* End of file */
+        }
+    }
+    return (FR_OK);
 }
 
 static FRESULT
 vfil_write(fhandle_t *fh, const void *buf, UINT len, UINT *wrote)
 {
+    FRESULT fr;
+
     if (fh->mf != NULL)
         return (fs_mtp_write(fh->mf, buf, len, wrote));
-    return (f_write(fh->fil, buf, len, wrote));
+    ra_resync(fh);  // Bring the FatFS pointer to the logical position
+    fr = f_write(fh->fil, buf, len, wrote);
+    fh->ra_fpos = f_tell(fh->fil);
+    return (fr);
 }
 
 static FRESULT
 vfil_lseek(fhandle_t *fh, FSIZE_t pos)
 {
+    FRESULT fr;
+
     if (fh->mf != NULL)
         return (fs_mtp_lseek(fh->mf, pos));
-    return (f_lseek(fh->fil, pos));
+    fh->ra_len = 0;  // Discard read-ahead; we are moving the pointer
+    fr = f_lseek(fh->fil, pos);
+    fh->ra_fpos = f_tell(fh->fil);
+    return (fr);
 }
 
 static FSIZE_t
@@ -782,7 +878,7 @@ vfil_tell(fhandle_t *fh)
 {
     if (fh->mf != NULL)
         return (fs_mtp_tell(fh->mf));
-    return (f_tell(fh->fil));
+    return (fh->ra_fpos);  // Logical position, not the read-ahead pointer
 }
 
 static FSIZE_t
@@ -798,6 +894,7 @@ vfil_truncate(fhandle_t *fh)
 {
     if (fh->mf != NULL)
         return (fs_mtp_truncate(fh->mf));
+    ra_resync(fh);
     return (f_truncate(fh->fil));
 }
 
@@ -823,6 +920,10 @@ vfil_close(fhandle_t *fh)
         free(fh->fil);
         fh->fil = NULL;
     }
+    free(fh->ra_buf);
+    fh->ra_buf  = NULL;
+    fh->ra_len  = 0;
+    fh->ra_fpos = 0;
     return (fr);
 }
 

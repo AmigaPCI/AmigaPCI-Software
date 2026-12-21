@@ -70,11 +70,14 @@ main_poll(void)
 {
     led_poll();
     sensor_poll();
-    config_poll();
+    amigartc_msg_poll();  // Service BEC messages between the slow pollers so a
+    config_poll();        // file-read reply is not delayed by the whole chain
     usb_poll();
+    amigartc_msg_poll();
     power_poll();
     fan_poll();
     keyboard_poll();
+    amigartc_msg_poll();
     kbrst_poll();
     mouse_poll();
     amigartc_poll();

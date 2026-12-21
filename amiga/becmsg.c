@@ -358,7 +358,7 @@ send_rtc_cmd(uint8_t cmd, void *arg, uint16_t arglen,
         }
         if ((got_magic[0] = get_nibble_hi()) == bec_magic[0])
             break;
-        cia_spin(CIA_USEC(100));
+        cia_spin(CIA_USEC(50));  // Reply-poll granularity (latency vs bus load)
     }
 
     got_magic[1] = get_nibble_lo();

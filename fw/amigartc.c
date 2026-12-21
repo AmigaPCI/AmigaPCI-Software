@@ -83,9 +83,10 @@ static const uint8_t bec_magic[] = { 0xc, 0xd, 0x6, 0x8 };
 
 uint8_t         bec_msg_inbuf[BEC_MSG_BUF_SIZE];
 uint8_t         bec_msg_outbuf[BEC_MSG_BUF_SIZE];
-uint            bec_msg_out_max;    // Message length in nibbles
-uint            bec_msg_out;        // Current send position in nibbles
-uint            bec_msg_in;         // Current receive position in nibbles
+/* Shared between the RTC ISR and the main loop; must be volatile */
+volatile uint   bec_msg_out_max;    // Message length in nibbles
+volatile uint   bec_msg_out;        // Current send position in nibbles
+volatile uint   bec_msg_in;         // Current receive position in nibbles
 static uint64_t bec_msg_in_timeout;
 uint64_t        bec_msg_out_timeout;
 char            bec_errormsg_delayed[80];  // Error message for slow path
@@ -284,6 +285,19 @@ amigartc_log(void)
 #endif
 }
 
+/*
+ * ISR anomaly counters. The RP5C01 snoop must capture each access while
+ * _RTCEN is asserted (a few microseconds), so this ISR must never printf():
+ * uart_putchar() is blocking, and a single character stalls the ISR long
+ * enough to miss the next nibble, which leaves an inbound message one byte
+ * short ("Msg in timeout: got 1032 of 1033"). The old printf("H")/("M")
+ * diagnostics are kept as counters here and reported from the main loop.
+ *   M = a write arrived with the data pins still driven (direction flip).
+ *   H = _RTCEN stayed asserted longer than the spin budget.
+ */
+volatile uint32_t rtc_isr_m_count;
+volatile uint32_t rtc_isr_h_count;
+
 RAM_FUNCTION
 void
 exti0_isr(void)
@@ -310,7 +324,7 @@ exti0_isr(void)
             while ((GPIO_IDR(A4_PORT) & RTCEN_PIN) == 0)
                 if (count++ == 100) {
                     if (power_state == POWER_STATE_ON)
-                        printf("H");
+                        rtc_isr_h_count++;  // Was printf("H"); see note above
                     break;
                 }
 
@@ -337,7 +351,7 @@ exti0_isr(void)
             if ((GPIO_MODER(D16_PORT) & 0x00ff00) != 0) {
                 set_rtc_dx_input();  // Stop driving data pins
                 __asm__ volatile("dmb");
-                printf("M");
+                rtc_isr_m_count++;  // Was printf("M"); see counter note above
                 gpio_value = GPIO_IDR(A4_PORT);
             }
             addr = (gpio_value >> 10) & 0xf;
@@ -429,14 +443,16 @@ exti0_isr(void)
                     break;
             }
 
-            /* Wait for _RTCEN to deassert */
-            count = 0;
-            while ((GPIO_IDR(A4_PORT) & RTCEN_PIN) == 0)
-                if (count++ == 100) {
-                    if (power_state == POWER_STATE_ON)
-                        printf("H");
-                    break;
-                }
+            /*
+             * No busy-wait for _RTCEN to deassert on writes: the address and
+             * data were already sampled at ISR entry, and EXTI0 is edge
+             * triggered with its pending bit cleared above, so returning while
+             * _RTCEN is still low cannot re-trigger this access. Waiting here
+             * only kept the ISR busy through the (very short) next access,
+             * which is how the following low nibble was missed on a late entry
+             * ("Msg in timeout: got 1032 of 1033"). The read path still waits,
+             * because it must hold the driven data until the Amiga latches it.
+             */
             DPRINTF(" %x=%x", addr, data);
         }
 #ifdef INTERRUPT_CAPTURE_RP5C01
@@ -735,56 +751,21 @@ amigartc_print(void)
            !!rtc_timer_en);
 }
 
+/*
+ * amigartc_msg_poll() services a completed inbound BEC message (slow path)
+ * and the outbound-message timeout. It is split out of amigartc_poll() so it
+ * can be called between the steps of main_poll(): a file read reply is then
+ * picked up as soon as the current step finishes, instead of waiting for the
+ * whole poll chain to come back around to amigartc_poll(). It is cheap when no
+ * message is pending (an early length check), and re-entrant calls while a
+ * slow message is already being processed are guarded out.
+ */
 void
-amigartc_poll(void)
+amigartc_msg_poll(void)
 {
-    if (bec_errormsg_delayed[0] != '\0') {
-        puts(bec_errormsg_delayed);
-        bec_errormsg_delayed[0] = '\0';
-    }
-
-    if (rtc_touched && rtc_timer_en) {
-        rtc_touched = 0;
-
-        if (power_state == POWER_STATE_ON) {
-            /* Sweep RP5C01 date/time to STM32 RTC */
-            amigartc_copy_time_rp5c01_to_stm32();
-            amigartc_print();
-        } else {
-            /* Discard RP5C01 time, which was possibly corrupted by power loss */
-            rtc_touched = 0;
-        }
-    }
-    if (rtc_ram_touched) {
-        rtc_ram_touched = 0;
-
-        if (power_state == POWER_STATE_ON) {
-            /* Sweep RP5C01 RAM to STM32 RTC */
-            amigartc_copy_ram_rp5c01_to_stm32();
-            printf("RP->STM32 RAM\n");
-        } else {
-            /* Discard RP5C01 ram, which was possibly corrupted by power loss */
-            rtc_ram_touched = 0;
-        }
-    }
     if (bec_msg_in >= (BEC_MSG_HDR_LEN + BEC_MSG_CRC_LEN) * 2) {
         uint expected = BEC_MSG_HDR_LEN + BEC_MSG_CRC_LEN +
                         ((bec_msg_inbuf[3] << 8) | bec_msg_inbuf[4]);
-#if 0
-{
-// XXX: CDH debug
-    static uint oexpected;
-    static uint omsg_in;
-    if (oexpected != expected) {
-        oexpected = expected;
-        printf("e %x\n", expected);
-    }
-    if (omsg_in != bec_msg_in) {
-        omsg_in = bec_msg_in;
-        printf("i %x\n", bec_msg_in);
-    }
-}
-#endif
         if (bec_msg_in >= expected * 2) {
             /*
              * msg_process_slow() may run main_poll() (USB storage I/O
@@ -819,6 +800,53 @@ amigartc_poll(void)
                (bec_msg_out - 1) / 2, bec_msg_out_max / 2);
         bec_msg_out = 0;
     }
+}
+
+void
+amigartc_poll(void)
+{
+    if (bec_errormsg_delayed[0] != '\0') {
+        puts(bec_errormsg_delayed);
+        bec_errormsg_delayed[0] = '\0';
+    }
+
+    /* Report ISR anomaly counters here (never from the ISR itself) */
+    {
+        static uint32_t last_m, last_h;
+        if ((rtc_isr_m_count != last_m) || (rtc_isr_h_count != last_h)) {
+            if (power_state == POWER_STATE_ON)
+                printf("RTC ISR: M=%lu H=%lu\n", rtc_isr_m_count,
+                       rtc_isr_h_count);
+            last_m = rtc_isr_m_count;
+            last_h = rtc_isr_h_count;
+        }
+    }
+
+    if (rtc_touched && rtc_timer_en) {
+        rtc_touched = 0;
+
+        if (power_state == POWER_STATE_ON) {
+            /* Sweep RP5C01 date/time to STM32 RTC */
+            amigartc_copy_time_rp5c01_to_stm32();
+            amigartc_print();
+        } else {
+            /* Discard RP5C01 time, which was possibly corrupted by power loss */
+            rtc_touched = 0;
+        }
+    }
+    if (rtc_ram_touched) {
+        rtc_ram_touched = 0;
+
+        if (power_state == POWER_STATE_ON) {
+            /* Sweep RP5C01 RAM to STM32 RTC */
+            amigartc_copy_ram_rp5c01_to_stm32();
+            printf("RP->STM32 RAM\n");
+        } else {
+            /* Discard RP5C01 ram, which was possibly corrupted by power loss */
+            rtc_ram_touched = 0;
+        }
+    }
+    amigartc_msg_poll();
 }
 
 #if 0
@@ -867,9 +895,19 @@ printf("(5)");
 void
 amigartc_reply_pending(void)
 {
-    rtc_data[1][RP_MAGIC_HI] = bec_msg_outbuf[0] >> 4;
+    /*
+     * The Amiga polls RP_MAGIC_HI for the first magic nibble, then reads
+     * RP_MAGIC_LO and the rest back to back. This runs in the main loop, so
+     * the RTC read ISR can preempt it between these stores. Publish the low
+     * nibble and the send position first and the high nibble (the value the
+     * Amiga waits on) last, with a barrier between, so a poll can never see
+     * the magic before the low nibble and bec_msg_out are in place -- which
+     * would misalign the reply and fail its CRC on the Amiga.
+     */
     rtc_data[1][RP_MAGIC_LO] = bec_msg_outbuf[0] & 0xf;
     bec_msg_out = 1;
+    __asm__ volatile ("dmb" ::: "memory");
+    rtc_data[1][RP_MAGIC_HI] = bec_msg_outbuf[0] >> 4;
 }
 
 /*

@@ -81,9 +81,9 @@ static const uint8_t bec_magic[] = { 0xc, 0xd, 0x6, 0x8 };
 
 uint8_t         bec_msg_inbuf[BEC_MSG_BUF_SIZE];
 uint8_t         bec_msg_outbuf[BEC_MSG_BUF_SIZE];
-uint            bec_msg_out_max;    // Message length in nibbles
-uint            bec_msg_out;        // Current send position in nibbles
-uint            bec_msg_in;         // Current receive position in nibbles
+volatile uint   bec_msg_out_max;    // Message length in nibbles
+volatile uint   bec_msg_out;        // Current send position in nibbles
+volatile uint   bec_msg_in;         // Current receive position in nibbles
 static uint64_t bec_msg_in_timeout;
 uint64_t        bec_msg_out_timeout;
 char            bec_errormsg_delayed[80];  // Error message for slow path
