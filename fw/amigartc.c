@@ -298,11 +298,43 @@ amigartc_log(void)
 volatile uint32_t rtc_isr_m_count;
 volatile uint32_t rtc_isr_h_count;
 
+/*
+ * Tracks whether the next reply read is expected to be the low nibble (a high
+ * nibble has been presented and its low read is still pending). It lets an empty
+ * ISR entry -- a read whose _RTCEN had already deasserted when we sampled --
+ * tell a missed low read (advance the position) from a missed high read (do
+ * not), so a single missed read of either nibble cannot desync the reply.
+ */
+static volatile uint8_t reply_expect_lo;
+
+/*
+ * reply_advance() steps the outbound message to the next byte and pre-loads its
+ * two nibbles into the magic registers. Shared by the low-nibble read (when its
+ * ISR is caught) and the empty ISR entry a missed low-nibble read still raises,
+ * so the send position advances exactly once per byte either way. Inlined into
+ * the RAM ISR (small static inline), so it adds no flash access.
+ */
+static inline void
+reply_advance(void)
+{
+    bec_msg_out += 2;
+    if (bec_msg_out < bec_msg_out_max) {
+        uint data = bec_msg_outbuf[bec_msg_out / 2];
+        rtc_data[1][RP_MAGIC_HI] = data >> 4;
+        rtc_data[1][RP_MAGIC_LO] = data & 0xf;
+    } else {
+        bec_msg_out = 0;  // End of message
+        rtc_data[1][RP_MAGIC_HI] = 0;
+        rtc_data[1][RP_MAGIC_LO] = 0;
+    }
+}
+
 RAM_FUNCTION
 void
 exti0_isr(void)
 {
     uint count = 0;
+    uint keep_driving = 0;  // Hold the pre-driven low nibble past this ISR
     uint32_t gpio_value = (volatile uint32_t) GPIO_IDR(A4_PORT);
     uint32_t ngpio_value;
 
@@ -319,26 +351,71 @@ exti0_isr(void)
             GPIO_BSRR(D16_PORT) = 0x00f00000 | (data << 4);  // Set data pins
             gpio_value = (gpio_value & ~0x00f0) | (data << 4);
 
-            /* Wait for _RTCEN to deassert */
+            /*
+             * Wait for _RTCEN to deassert.
+             *
+             * The high gap in _RTCEN between two back-to-back accesses (such
+             * as the high and low nibble reads of a BEC reply byte) can be
+             * shorter than one pass of this polling loop, in which case the
+             * loop never sees _RTCEN deassert and keeps waiting right through
+             * the next access, with the previous register's data still on the
+             * bus. The address lines are watched as well, so that a new
+             * access is noticed even when the gap is missed. If it is another
+             * read, the new register is driven immediately. The (edge
+             * triggered) EXTI for that access remains pending, and is seen
+             * as an empty ISR entry after this one returns.
+             */
             count = 0;
-            while ((GPIO_IDR(A4_PORT) & RTCEN_PIN) == 0)
+            while (1) {
+                uint32_t ngpio = GPIO_IDR(A4_PORT);
+                if (ngpio & RTCEN_PIN)
+                    break;
+                if (unlikely((ngpio ^ gpio_value) &
+                             (A2_PIN | A3_PIN | A4_PIN | A5_PIN | R_WA_PIN))) {
+                    if ((ngpio & R_WA_PIN) == 0) {
+                        /* Write: stop driving; too late to capture it */
+                        set_rtc_dx_input();
+                        break;
+                    }
+                    data = rtc_data[rtc_cur_bank][(ngpio >> 10) & 0xf];
+                    GPIO_BSRR(D16_PORT) = 0x00f00000 | (data << 4);
+                    gpio_value = (ngpio & ~0x00f0) | (data << 4);
+                }
                 if (count++ == 100) {
                     if (power_state == POWER_STATE_ON)
                         rtc_isr_h_count++;  // Was printf("H"); see note above
                     break;
                 }
+            }
 
-            if ((addr == RP_MAGIC_LO) && (rtc_cur_bank == 1) &&
-                (bec_msg_out != 0)) {
-                bec_msg_out += 2;
-                if (bec_msg_out < bec_msg_out_max) {
-                    data = bec_msg_outbuf[bec_msg_out / 2];
-                    rtc_data[1][RP_MAGIC_HI] = data >> 4;
-                    rtc_data[1][RP_MAGIC_LO] = data & 0xf;
-                } else if (bec_msg_out >= bec_msg_out_max) {
-                    bec_msg_out = 0;  // End of message
-                    rtc_data[1][RP_MAGIC_HI] = 0;
-                    rtc_data[1][RP_MAGIC_LO] = 0;
+            if ((rtc_cur_bank == 1) && (bec_msg_out != 0)) {
+                if (addr == RP_MAGIC_LO) {
+                    /*
+                     * Low nibble read caught: advance to the next byte, then
+                     * pre-drive its high nibble and hold the pins, so the
+                     * following high read is correct even if its ISR is
+                     * late/missed.
+                     */
+                    reply_advance();
+                    if (bec_msg_out != 0) {
+                        GPIO_BSRR(D16_PORT) =
+                            0x00f00000 | (rtc_data[1][RP_MAGIC_HI] << 4);
+                        keep_driving = 1;
+                    }
+                    reply_expect_lo = 0;
+                } else if (addr == RP_MAGIC_HI) {
+                    /*
+                     * High nibble latched. The matching low read follows only
+                     * ~2 us later -- too soon to count on re-entering this ISR
+                     * for it -- so pre-drive the low nibble now and hold the
+                     * pins, so that read is correct even if its ISR is
+                     * late/missed. The position advances on the low read, or on
+                     * the empty entry a missed low read still raises.
+                     */
+                    GPIO_BSRR(D16_PORT) =
+                        0x00f00000 | (rtc_data[1][RP_MAGIC_LO] << 4);
+                    keep_driving = 1;
+                    reply_expect_lo = 1;
                 }
             }
         } else {
@@ -460,7 +537,8 @@ exti0_isr(void)
         amigartc_tick[amigartc_prod] = TIM_CNT(TIM2);
         amigartc_prod = (amigartc_prod + 1) % ARRAY_SIZE(amigartc_cap);
 #endif
-        set_rtc_dx_input();  // Stop driving data pins
+        if (!keep_driving)
+            set_rtc_dx_input();  // Stop driving data pins
         return;
 
         gpio_value = ngpio_value;
@@ -469,7 +547,39 @@ exti0_isr(void)
         }
     }
 
-    set_rtc_dx_input();  // Stop driving data pins
+    /*
+     * Reached only on an "empty" entry: the EXTI fired but _RTCEN was already
+     * deasserted when we sampled, so the loop body ran zero times -- a read we
+     * were too late to service. Its value was already correct, because the
+     * previous reply read pre-drove the nibble this one wanted and held the
+     * pins; all that remains is to keep the send position in step.
+     * reply_expect_lo says which nibble was missed: a low read advances to the
+     * next byte (and we pre-drive that byte's high nibble for the read after);
+     * a missed high read must NOT advance (we pre-drive this byte's low nibble
+     * for the low read still to come). This way a single missed read of either
+     * nibble cannot desync or corrupt the stream.
+     */
+    if ((rtc_cur_bank == 1) && (bec_msg_out != 0)) {
+        if (reply_expect_lo) {
+            reply_advance();
+            reply_expect_lo = 0;
+            if (bec_msg_out != 0) {
+                set_rtc_dx_output();
+                GPIO_BSRR(D16_PORT) =
+                    0x00f00000 | (rtc_data[1][RP_MAGIC_HI] << 4);
+                keep_driving = 1;
+            }
+        } else {
+            set_rtc_dx_output();
+            GPIO_BSRR(D16_PORT) =
+                0x00f00000 | (rtc_data[1][RP_MAGIC_LO] << 4);
+            keep_driving = 1;
+            reply_expect_lo = 1;
+        }
+    }
+
+    if (!keep_driving)
+        set_rtc_dx_input();  // Stop driving data pins
 }
 
 /*
@@ -904,6 +1014,7 @@ amigartc_reply_pending(void)
      * the magic before the low nibble and bec_msg_out are in place -- which
      * would misalign the reply and fail its CRC on the Amiga.
      */
+    reply_expect_lo = 0;  // Amiga polls the high nibble first
     rtc_data[1][RP_MAGIC_LO] = bec_msg_outbuf[0] & 0xf;
     bec_msg_out = 1;
     __asm__ volatile ("dmb" ::: "memory");
@@ -919,6 +1030,7 @@ amigartc_reset(void)
 {
     uint cur;
     bec_msg_out = 0;
+    reply_expect_lo = 0;
     rtc_data[1][RP_MAGIC_HI] = 0;  // BEC message interface
     rtc_data[1][RP_MAGIC_LO] = 0;  // BEC message interface
     for (cur = 0; cur < 4; cur++) {
