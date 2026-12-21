@@ -31,6 +31,14 @@ const char *bec_err(uint status);
  */
 uint bec_msg_data_max(void);
 
+/*
+ * If the keyboard (slow) interface is in use, probe the RTC (fast) interface
+ * and switch to it if it answers. A handler with a periodic timer calls this
+ * so it recovers the RTC interface if it was unavailable at first contact.
+ * Returns non-zero if the RTC interface is now in use.
+ */
+int bec_msg_rtc_upgrade(void);
+
 void cia_spin(unsigned int ticks);
 extern uint8_t bec_msg_interface;
 extern uint16_t bec_rx_timeout;  // Message timeout in milliseconds

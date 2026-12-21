@@ -117,6 +117,12 @@ extern struct ExecBase *SysBase;
 extern uint flag_debug;
 uint8_t bec_msg_interface = BEC_MSG_INTERFACE_UNKNOWN;
 uint16_t bec_rx_timeout = 0;
+/*
+ * When non-zero, send_rtc_cmd() waits only this many milliseconds for the
+ * reply instead of the usual (500 + bec_rx_timeout). Used by the RTC
+ * upgrade probe so it fails fast on a machine with no RTC message path.
+ */
+uint16_t bec_rtc_probe_ms = 0;
 
 /*
  * Keyboard interface transmit (Amiga to BEC) rate: the CIA-A timer A
@@ -335,7 +341,8 @@ send_rtc_cmd(uint8_t cmd, void *arg, uint16_t arglen,
     Forbid();
 
     /* Wait for reply */
-    timeout = (500 + bec_rx_timeout) << 10;  // Default is 500 ms
+    timeout = (bec_rtc_probe_ms ? bec_rtc_probe_ms
+                                : (500 + bec_rx_timeout)) << 10;  // Default 500 ms
     last_tick = cia_ticks();
     while (1) {
         uint16_t now_tick = cia_ticks();
@@ -936,6 +943,48 @@ send_cmd(uint8_t cmd, void *arg, uint16_t arglen,
     if (sem != NULL)
         ReleaseSemaphore(sem);
     return (rc);
+}
+
+/*
+ * bec_msg_rtc_upgrade
+ * -------------------
+ * If the message interface is currently the (slow) keyboard interface,
+ * probe the (fast) RTC interface once and switch to it if it answers.
+ *
+ * The interface is chosen once, on first contact, and then cached. If the
+ * RTC path was momentarily unavailable then (for example becfs was started
+ * while the BEC was resetting), the keyboard interface is picked and kept,
+ * leaving becfs slow for the rest of its run. A caller with a periodic
+ * timer (becfs) calls this so it upgrades to RTC once the RTC path appears.
+ *
+ * The probe uses a short reply timeout so it costs little on a machine with
+ * no RTC message path (for example an A4000T), where it simply keeps
+ * failing fast and the keyboard interface stays in use.
+ *
+ * Returns non-zero if the interface is (now) the RTC interface.
+ */
+int
+bec_msg_rtc_upgrade(void)
+{
+    struct SignalSemaphore *sem;
+    uint rc;
+
+    if (bec_msg_interface != BEC_MSG_INTERFACE_KBD)
+        return (bec_msg_interface == BEC_MSG_INTERFACE_RTC);
+
+    sem = bec_msg_lock();
+    if (sem != NULL)
+        ObtainSemaphore(sem);
+    if (bec_msg_interface == BEC_MSG_INTERFACE_KBD) {
+        bec_rtc_probe_ms = 50;  // RTC NOP replies at once; fail fast if no RTC
+        rc = send_rtc_cmd(BEC_CMD_NOP, NULL, 0, NULL, 0, NULL);
+        bec_rtc_probe_ms = 0;
+        if (rc == 0)
+            bec_msg_interface = BEC_MSG_INTERFACE_RTC;
+    }
+    if (sem != NULL)
+        ReleaseSemaphore(sem);
+    return (bec_msg_interface == BEC_MSG_INTERFACE_RTC);
 }
 
 #define BEC_KBD_DATA_MAX 256  // Preferred payload on the keyboard interface

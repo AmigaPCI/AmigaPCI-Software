@@ -258,6 +258,17 @@ handle_messages(void)
                 if ((runtime & 7) == 0)
                     do_refresh++;
                 if (do_refresh) {
+                    /*
+                     * The message interface is chosen once, on first contact.
+                     * If the fast RTC interface was unavailable then (for
+                     * example becfs was started while the BEC was resetting),
+                     * the slow keyboard interface was kept. Re-probe here so
+                     * becfs upgrades to RTC once it becomes available. The
+                     * probe fails fast where there is no RTC path.
+                     */
+                    if ((bec_msg_interface == BEC_MSG_INTERFACE_KBD) &&
+                        bec_msg_rtc_upgrade())
+                        printf("becfs: BEC RTC interface available; now using it\n");
                     if (REFRESH_VOLUME_LIST() == 0)
                         do_refresh = 0;
                     else
@@ -523,6 +534,12 @@ show_usage:
             timer_restart(1000 / TICKS_PER_SECOND);
         }
     }
+
+    if (flag_output)
+        printf("becfs: BEC %s message interface\n",
+               (bec_msg_interface == BEC_MSG_INTERFACE_RTC) ? "RTC" :
+               (bec_msg_interface == BEC_MSG_INTERFACE_KBD) ? "keyboard" :
+               "(not detected)");
 
     /* Returns after all volumes have been freed or abandoned */
     handle_messages();
