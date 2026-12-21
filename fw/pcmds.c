@@ -357,7 +357,7 @@ cmd_time_set(int argc, char * const *argv)
     else if (have_date)
         rtc_set_date(year, mon, day, 0);
     else if (have_time)
-        rtc_set_time(hour, min, sec, 0, 0);
+        rtc_set_time(hour, min, sec, 1, 0);  // 24-hour format
     rtc_allow_writes(FALSE);
 
     rtc_print(1, 1);
@@ -981,7 +981,7 @@ static const char *const debug_flag_bits[] = {
     "USBReport", "DecodeMisc", "DecodeMouse", "DecodeJoystick",
         "DecodeKeyboard", "USBControl", "USBTrace", "USBUsrLog",
     "I2C", "I2CLL", "HIDEN", "BECMsg",
-        "Fan", "SPI", "", "",
+        "Fan", "SPI", "RTCUpdate", "",
     "", "", "", "",
         "", "", "", "",
 };

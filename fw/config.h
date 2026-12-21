@@ -34,6 +34,7 @@
 #define DF_BECMSG           0x00080000  // BEC messages
 #define DF_FAN              0x00100000  // Fan limit changes
 #define DF_SPI              0x00200000  // SPI operations
+#define DF_RTC_UPDATE       0x00400000  // RTC fields changed by Amiga write
 
 #define CF_MOUSE_INVERT_X   0x00000001  // Invert mouse X axis
 #define CF_MOUSE_INVERT_Y   0x00000002  // Invert mouse Y axis

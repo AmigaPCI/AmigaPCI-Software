@@ -35,7 +35,7 @@
 
 #define TIME_STR_NO_MSEC     ((uint) -1)   // Do not display milliseconds
 
-#define DAYS_2024            19722       // Number of days between 1970 and 2024
+#define DAYS_2024            19723       // Number of days between 1970 and 2024
 
 /*
  * libopencm3 does not yet define these for STM32F2
@@ -135,6 +135,19 @@ rtc_init_mode(bool_t enter)
     } else {
         /* Exit initialization mode and start the clock */
         RTC_ISR &= ~RTC_ISR_INIT;
+
+        /*
+         * The RTC_DR shadow register can be left holding the previous
+         * date after the calendar is updated, in which case the next read
+         * would return the new time with the old date. Reading RTC_DR
+         * releases it, and it is then reloaded at the next shadow update
+         * (measured at up to 4 RTCCLK periods, which is 122 usec with the
+         * 32.768 kHz LSE). The RSF flag is not usable for detecting this,
+         * as it remains set across the update.
+         */
+        (void) RTC_TR;
+        (void) RTC_DR;
+        timer_delay_usec(250);
     }
 
     return (RC_SUCCESS);
@@ -240,6 +253,81 @@ rtc_set_calibrate_offset(int offset)
            val, val_new, calibr, calibr_new);
 }
 
+/*
+ * Sum of days in each month and all prior months.  February is assumed
+ * to have 28 days, so if this is a leap year, the result for any month
+ * following February must be fixed up by 1 day.  Whether to add a day
+ * may be determined as follows:
+ *     add_day = (is_leap_year(year) && (mon > 2)) ? 1 : 0;
+ */
+static const uint16_t month_doy[] =
+{ 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365 };
+
+/*
+ * is_leap_year() indicates whether the specified year is a leap year.
+ *
+ * @param [in]  year  - The year to test.
+ *
+ * @return      TRUE  - The specified year is a leap year.
+ * @return      FALSE - The specified year is not a leap year.
+ */
+static bool_t
+is_leap_year(uint year)
+{
+    if (((year % 4) == 0) && (((year % 100) != 0) || ((year % 400) == 0)))
+        return (TRUE);
+    return (FALSE);
+}
+
+/*
+ * days_since_1970() returns the number of days between the start of 1970 and
+ *                   the start of the specified year.  Note that the days in
+ *                   the specified year are not included.  This function is only
+ *                   accurate up to year 2100.
+ *
+ * @param [in]  year  - The year to test.
+ *
+ * @return      The number of days between the start of 1970 and the start
+ *              of the specified year.
+ */
+static uint
+days_since_1970(uint year)
+{
+    uint leap_years;
+
+    if (year < 1971)
+        return (0);
+
+    leap_years = (year - 1969) / 4;
+    return ((year - 1970) * 365 + leap_years);
+}
+
+/*
+ * rtc_calc_dow() calculates the day of the week for the specified date,
+ *                in STM32 RTC format.
+ *
+ * @param [in]  year - The year (0..99 is assumed to be 2000..2099).
+ * @param [in]  mon  - The month (1-12).
+ * @param [in]  day  - The day of month (1-31).
+ *
+ * @return      The day of week (1=Monday .. 7=Sunday).
+ */
+static uint
+rtc_calc_dow(uint year, uint mon, uint day)
+{
+    uint days;
+
+    if (year < 100)
+        year += 2000;
+    if ((mon < 1) || (mon > 12))
+        mon = 1;
+
+    days = days_since_1970(year) + month_doy[mon - 1] + day - 1 +
+           ((is_leap_year(year) && (mon > 2)) ? 1 : 0);
+
+    return ((days + 3) % 7 + 1);  // 1970-01-01 was a Thursday
+}
+
 static rc_t
 rtc_check_date(uint *year, uint mon, uint day)
 {
@@ -276,7 +364,8 @@ rtc_check_time(uint hour, uint min, uint sec)
  * @param [in]  day  - The day number (1..31).  Depending on the month number,
  *                     some day numbers are invalid (for example day 30 in
  *                     month 2).
- * @param [in]  dow  - The day-of-week number (1..7).
+ * @param [in]  dow  - The day-of-week number (1=Monday .. 7=Sunday), or
+ *                     0 to calculate it from the date.
  *
  * @return      None.
  */
@@ -285,6 +374,9 @@ rtc_set_date(uint year, uint mon, uint day, uint dow)
 {
     if (rtc_check_date(&year, mon, day) != RC_SUCCESS)
         return;      // error printed
+
+    if ((dow < 1) || (dow > 7))
+        dow = rtc_calc_dow(year, mon, day);
 
     if (rtc_init_mode(TRUE) != RC_SUCCESS)
         return;
@@ -353,15 +445,19 @@ rtc_set_time(uint hour, uint min, uint sec, uint is_24hour, uint ampm)
 void
 rtc_set_datetime(uint year, uint mon, uint day, uint hour, uint min, uint sec)
 {
-    uint dow   = 1;  // Monday
+    uint dow;
     uint ampm  = 0;  // 24-hour notation
 
     if ((rtc_check_date(&year, mon, day) != RC_SUCCESS) ||
         (rtc_check_time(hour, min, sec) != RC_SUCCESS))
         return;      // error printed
 
+    dow = rtc_calc_dow(year, mon, day);
+
     if (rtc_init_mode(TRUE) != RC_SUCCESS)
         return;
+
+    RTC_CR &= ~RTC_CR_FMT;  // 24-hour format
 
     RTC_DR = (rtc_binary_to_bcd(year)  << 16) |
              (dow << 13)                      |
@@ -670,55 +766,6 @@ rtc_get_time(uint *year, uint *mon, uint *day,
 }
 
 /*
- * Sum of days in each month and all prior months.  February is assumed
- * to have 28 days, so if this is a leap year, the result for any month
- * following February must be fixed up by 1 day.  Whether to add a day
- * may be determined as follows:
- *     add_day = (is_leap_year(year) && (mon > 2)) ? 1 : 0;
- */
-static const uint16_t month_doy[] =
-{ 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365 };
-
-/*
- * is_leap_year() indicates whether the specified year is a leap year.
- *
- * @param [in]  year  - The year to test.
- *
- * @return      TRUE  - The specified year is a leap year.
- * @return      FALSE - The specified year is not a leap year.
- */
-static bool_t
-is_leap_year(uint year)
-{
-    if (((year % 4) == 0) && (((year % 100) != 0) || ((year % 400) == 0)))
-        return (TRUE);
-    return (FALSE);
-}
-
-/*
- * days_since_1970() returns the number of days between the start of 1970 and
- *                   the start of the specified year.  Note that the days in
- *                   the specified year are not included.  This function is only
- *                   accurate up to year 2100.
- *
- * @param [in]  year  - The year to test.
- *
- * @return      The number of days between the start of 1970 and the start
- *              of the specified year.
- */
-static uint
-days_since_1970(uint year)
-{
-    uint leap_years;
-
-    if (year < 1971)
-        return (0);
-
-    leap_years = (year - 1969) / 4;
-    return ((year - 1970) * 365 + leap_years);
-}
-
-/*
  * rtc_to_utc() converts individual values representing year, month, day,
  *              hour, minute, and second in local time format into UTC
  *              seconds since 1970 (UNIX timestamp).
@@ -789,21 +836,21 @@ utc_to_rtc(uint32_t secs, uint *year, uint *mon, uint *day, uint *hour,
         *year = 1970;
         leap = 0;
     }
-    while (days > 365 + leap) {
+    /* days is now the zero-based day count from the start of *year */
+    while (days >= 365 + leap) {
         days -= (365 + leap);
         (*year)++;
         leap = is_leap_year(*year) ? 1 : 0;
     }
-    leap = is_leap_year(*year);
 
     /* Locate current month */
     for (month = 1; month < 12; month++)
-        if (month_doy[month] + ((month >= 2) ? leap : 0) >= days)
+        if (days < month_doy[month] + ((month >= 2) ? leap : 0))
             break;
     *mon = month;
 
     /* Current day is remainder (one-based, not zero-based) */
-    *day = days - month_doy[month - 1] - ((month > 2) ? leap : 0);
+    *day = days - month_doy[month - 1] - ((month > 2) ? leap : 0) + 1;
 }
 
 /*

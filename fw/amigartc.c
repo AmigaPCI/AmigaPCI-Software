@@ -650,9 +650,94 @@ amigartc_copy_ram_rp5c01_to_stm32(void)
     rtc_allow_writes(FALSE);
 }
 
+/*
+ * print_if_changed() prints a two-digit field only if it differs from the
+ * previous value; otherwise "xx" is printed as a placeholder.
+ */
+static void
+print_if_changed(uint oldv, uint newv, uint is_hex)
+{
+    if (oldv == newv)
+        printf("xx");
+    else
+        printf(is_hex ? "%02x" : "%02u", newv);
+}
+
+/*
+ * amigartc_print_update() reports which STM32 RTC fields are about to be
+ * changed by the sweep of RP5C01 registers. Unchanged fields are shown as
+ * 'x'. Example where only the hour changed:
+ *     xxxx-xx-xx 13:xx:xx dow=x xx-hr  alarm=xx xx:xx dow=x EN=x
+ * The alarm is day-of-month, hour, minute, and day-of-week (the RP5C01
+ * has no alarm month). EN (timer enable) is not stored in the STM32 RTC,
+ * so it is always shown as unchanged.
+ */
+static void
+amigartc_print_update(uint year, uint month, uint day, uint dow,
+                      uint hour, uint minute, uint second,
+                      uint hour_24, uint am_pm, uint32_t alarm)
+{
+    uint32_t tr      = RTC_TR;
+    uint32_t dr      = RTC_DR;
+    uint32_t oalarm  = RTC_BKPXR(1);
+    uint     ohour24 = (RTC_CR & RTC_CR_FMT) ? 0 : 1;
+    uint     oam_pm  = (tr >> 22) & 1;
+    uint     oyear   = rtc_bcd_to_binary((dr >> 16) & 0xff);
+    uint     odow    = ((dr >> 13) & 7) % 7;  // STM32 7=Sunday -> 0
+
+    hour_24 = !!hour_24;
+    am_pm   = !!am_pm;
+
+    if (oyear == year)
+        printf("xxxx");
+    else
+        printf("%02u%02u", (year >= 78) ? 19 : 20, year);
+    putchar('-');
+    print_if_changed(rtc_bcd_to_binary((dr >> 8) & 0x1f), month, 0);
+    putchar('-');
+    print_if_changed(rtc_bcd_to_binary(dr & 0x3f), day, 0);
+    putchar(' ');
+    print_if_changed(rtc_bcd_to_binary((tr >> 16) & 0x3f), hour, 0);
+    putchar(':');
+    print_if_changed(rtc_bcd_to_binary((tr >> 8) & 0x7f), minute, 0);
+    putchar(':');
+    print_if_changed(rtc_bcd_to_binary(tr & 0x7f), second, 0);
+
+    if (odow == dow)
+        printf(" dow=x ");
+    else
+        printf(" dow=%x ", dow);
+
+    if (ohour24 == hour_24)
+        printf("xx-hr");
+    else
+        printf("%u-hr", hour_24 ? 24 : 12);
+    if (!hour_24 && ((ohour24 != hour_24) || (oam_pm != am_pm)))
+        printf(am_pm ? " p.m." : " a.m.");
+
+    printf("  alarm=");
+    print_if_changed((oalarm >> 20) & 0xff, (alarm >> 20) & 0xff, 1);  // day
+    putchar(' ');
+    print_if_changed((oalarm >> 8) & 0xff, (alarm >> 8) & 0xff, 1);    // hour
+    putchar(':');
+    print_if_changed(oalarm & 0xff, alarm & 0xff, 1);                  // minute
+    if (((oalarm >> 16) & 0xf) == ((alarm >> 16) & 0xf))
+        printf(" dow=x");
+    else
+        printf(" dow=%x", (uint) ((alarm >> 16) & 0xf));
+    printf(" EN=x\n");
+}
+
 static void
 amigartc_copy_time_rp5c01_to_stm32(void)
 {
+    uint32_t alarm = rtc_data[1][2] |
+                     (rtc_data[1][3] << 4) |
+                     (rtc_data[1][4] << 8) |
+                     (rtc_data[1][5] << 12) |
+                     (rtc_data[1][6] << 16) |
+                     (rtc_data[1][7] << 20) |
+                     (rtc_data[1][8] << 24);
     uint second   = rtc_data[0][0]  + rtc_data[0][1]  * 10;
     uint minute   = rtc_data[0][2]  + rtc_data[0][3]  * 10;
     uint hour     = rtc_data[0][4]  + rtc_data[0][5]  * 10;
@@ -690,21 +775,22 @@ amigartc_copy_time_rp5c01_to_stm32(void)
         }
         return;
     }
-// dprintf(DF_RTC, "%u-%u-%u %u:%u:%u", year, month, day, hour, minute, second);
+    if (config.debug_flag & DF_RTC_UPDATE) {
+        amigartc_print_update(year, month, day, dow, hour, minute, second,
+                              hour_24, am_pm, alarm);
+    }
 
+    /*
+     * Day of week: RP5C01 (AmigaOS) is 0=Sunday .. 6=Saturday.
+     *              STM32 RTC is 1=Monday .. 7=Sunday (0 is not allowed).
+     */
     rtc_allow_writes(TRUE);
-    rtc_set_date(year, month, day, dow);
+    rtc_set_date(year, month, day, (dow == 0) ? 7 : dow);
     /* rtc_set_time() takes (hour, min, sec, is_24hour, ampm) */
     rtc_set_time(hour, minute, second, hour_24, am_pm);
     rtc_allow_writes(FALSE);
 
-    RTC_BKPXR(1) = rtc_data[1][2] |
-                   (rtc_data[1][3] << 4) |
-                   (rtc_data[1][4] << 8) |
-                   (rtc_data[1][5] << 12) |
-                   (rtc_data[1][6] << 16) |
-                   (rtc_data[1][7] << 20) |
-                   (rtc_data[1][8] << 24);
+    RTC_BKPXR(1) = alarm;
 }
 
 static void
@@ -719,7 +805,7 @@ amigartc_copy_time_stm32_to_rp5c01(void)
     uint day      = rtc_bcd_to_binary(dr & 0x3f);
     uint month    = rtc_bcd_to_binary((dr >> 8) & 0x1f);
     uint year     = rtc_bcd_to_binary(dr >> 16);
-    uint dow      = (dr >> 13) & 7;
+    uint dow      = ((dr >> 13) & 7) % 7;  // STM32 7=Sunday -> RP5C01 0
     /* RTC_CR_FMT set = 12-hour (AM/PM) format, clear = 24-hour format */
     uint hour_24  = (RTC_CR & RTC_CR_FMT) ? 0 : 1;
     uint am_pm    = ((tr >> 22) & 1) << 1;  // PM flag (RTC_TR bit 22) into BIT(1)
@@ -843,7 +929,7 @@ amigartc_print(void)
     uint year     = rtc_data[0][11] + rtc_data[0][12] * 10;
 
     printf("%02u%x%x-%x%x-%x%x %x%x:%x%x:%x%x dow=%x %u-hr%s  "
-           "alarm=%x%x-%x%x %x%x:%x%x dow=%x EN=%u\n",
+           "alarm=%x%x %x%x:%x%x dow=%x EN=%u\n",
            (year >= 78) ? 19 : 20,
            rtc_data[0][12], rtc_data[0][11],  // year
            rtc_data[0][10], rtc_data[0][9],   // month
@@ -853,7 +939,6 @@ amigartc_print(void)
            rtc_data[0][1], rtc_data[0][0],    // second
            rtc_data[0][6],                    // dow
            hour_24 ? 24 : 12, hour_24 ? "" : am_pm ? " p.m." : " a.m.",
-           rtc_data[1][10], rtc_data[1][9],   // alarm month
            rtc_data[1][8], rtc_data[1][7],    // alarm day
            rtc_data[1][5], rtc_data[1][4],    // alarm hour
            rtc_data[1][3], rtc_data[1][2],    // alarm minute
