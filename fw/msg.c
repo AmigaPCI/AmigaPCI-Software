@@ -315,10 +315,12 @@ msg_process_slow(void)
             reply.bid_time[3] = 0;
             strcpy(reply.bid_serial, (const char *)cpu_serial_str);
             reply.bid_rev        = SWAP16(0x0002);     // Protocol version 0.2
-            reply.bid_features   = SWAP16(0x0001);     // Features
+            reply.bid_features   = SWAP16(BID_FEATURE_CAN_FW_UPDATE |
+                                          BID_FEATURE_AC_POWERON);
             reply.bid_board_type = config.board_type;
             reply.bid_board_rev  = config.board_rev;
-            strcpy(reply.bid_name, config.name);
+            strncpy(reply.bid_name, config.name,
+                    sizeof (reply.bid_name) - 1);
             reply.bid_size       = SWAP32((uintptr_t) &_fw_size);
             msg_reply(BEC_STATUS_OK, sizeof (reply), &reply, 0, NULL);
             break;
@@ -462,6 +464,38 @@ bad_arg:
             msg_reply(BEC_STATUS_OK, sizeof (*req), req, count * 2, repbuf);
             break;
         }
+        case BEC_CMD_SET: {
+            /*
+             * The request is the NUL-terminated name of the setting,
+             * followed by its NUL-terminated value.
+             */
+            const char *what = (const char *) &bec_msg_inbuf[BEC_MSG_HDR_LEN];
+            const char *value;
+            uint whatlen;
+
+            if ((msglen < 2) || (what[msglen - 1] != '\0')) {
+                msg_reply(BEC_STATUS_BADLEN, 0, NULL, 0, NULL);
+                break;
+            }
+            whatlen = strlen(what);
+            if (whatlen + 2 > msglen)
+                goto bad_arg;  // No value
+            value = what + whatlen + 1;
+
+            if (strcmp(what, "name") == 0) {
+                /* The board name must fit in bid_name of bec_id_t */
+                if (strlen(value) >= sizeof (((bec_id_t *) NULL)->bid_name))
+                    goto bad_arg;
+                if (strcmp(config.name, value) != 0) {
+                    memset(config.name, 0, sizeof (config.name));
+                    strcpy(config.name, value);
+                    config_updated();
+                }
+                msg_reply(BEC_STATUS_OK, 0, NULL, 0, NULL);
+                break;
+            }
+            goto bad_arg;
+        }
         case BEC_CMD_FW_UNLOCK:
             fsrv_sync_all();  // Flush files open for write
             msg_reply(BEC_STATUS_OK, 0, NULL, 0, NULL);
@@ -520,6 +554,7 @@ bad_arg:
                     reply.bcg_amiga_kbd_state |= BCG_AKBD_STATE_SENT_WAKE;
                 if (keyboard_cap_src_req != 0)
                     reply.bcg_amiga_kbd_state |= BCG_AKBD_STATE_CAPTURE;
+                reply.bcg_ac_poweron = config.ps_on_mode & 1;
                 msg_reply(BEC_STATUS_OK, sizeof (reply), &reply, 0, NULL);
                 break;
             }

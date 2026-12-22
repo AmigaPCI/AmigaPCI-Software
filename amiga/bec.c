@@ -36,6 +36,7 @@ const char *version = "\0$VER: bec "VERSION" ("BUILD_DATE") \xA9 Chris Hooper";
 #include "amiga_kbd_codes.h"
 #include "../fw/bec_cmd.h"
 #include "becmsg.h"
+#include "bec_fw.h"
 #include "crc32.h"
 
 #ifndef ADDR8
@@ -76,14 +77,7 @@ extern struct ExecBase *SysBase;
 #define MEM_LOOPS         1000000
 #define ROM_WINDOW_SIZE   (512 << 10)  // 512 KB
 #define MAX_CHUNK         (16 << 10)   // 16 KB
-#define FW_READ_CHUNK     (8 << 10)    // 8 KB
 #define FW_READ_DOTS      32           // Width of fwread progress bar
-#define FW_READ_RETRIES   5            // Attempts per fwread transfer
-#define FW_WRITE_CHUNK    64           // Bytes per BEC_CMD_FW_WRITE
-#define FW_WRITE_RETRIES  5            // Attempts per fwwrite transfer
-#define FW_INFO_MAGIC     0x42454346   // "BECF" firmware info structure
-#define FW_INFO_MIN_SIZE  20           // Minimum firmware info struct size
-#define STM32_FLASH_BASE  0x08000000   // BEC flash address of firmware
 #define SENSORS_PER_REPLY 16           // Max sensors per BEC_CMD_SENSORS reply
 #define TERM_OUTPUT_MAX   128          // Max bytes per BEC_CMD_CONS_OUTPUT
 #define TERM_SCAN_TICKS   14000        // CIA ticks (~20 ms) between key polls
@@ -922,7 +916,7 @@ cmd_set_usage:
         if (rc != 0) {
             printf("Failed to set board name: (%s)\n", bec_err(rc));
         } else {
-            printf("Set board name to \"%s\"\n", buf);
+            printf("Set board name to \"%s\"\n", buf + bufpos);
         }
         return (rc);
     } else {
@@ -930,62 +924,6 @@ cmd_set_usage:
         goto cmd_set_usage;
     }
     return (0);
-}
-
-/*
- * fw_read_chunk
- * -------------
- * Read up to FW_READ_CHUNK bytes of BEC firmware at the specified offset
- * using BEC_CMD_FW_READ. The reply header is placed at the start of rbuf,
- * which must be sizeof (bec_fw_rw_t) + FW_READ_CHUNK bytes, followed by
- * the data. The BEC may return less data than requested.
- *
- * Returns the number of bytes read, or 0 on failure.
- */
-static uint
-fw_read_chunk(uint offset, uint fw_size, uint8_t *rbuf, uint *retries)
-{
-    bec_fw_rw_t  req;
-    bec_fw_rw_t *rhdr = (bec_fw_rw_t *) rbuf;
-    uint         rbuf_size = sizeof (bec_fw_rw_t) + FW_READ_CHUNK;
-    uint         rlen;
-    uint         len;
-    uint         rc;
-    uint         tries;
-
-    memset(&req, 0, sizeof (req));
-    req.bfrw_offset = offset;
-    len = fw_size - offset;
-    if (len > FW_READ_CHUNK)
-        len = FW_READ_CHUNK;
-    req.bfrw_size = len;
-
-    /* Reads have no side effects, so retry any failure */
-    for (tries = 0; tries < FW_READ_RETRIES; tries++) {
-        rc = send_cmd_retry(BEC_CMD_FW_READ, &req, sizeof (req),
-                            rbuf, rbuf_size, &rlen);
-        if (rc == 0)
-            break;
-        (*retries)++;
-        if (flag_debug)
-            printf("\nFW read at offset 0x%x retry: (%s)\n",
-                   offset, bec_err(rc));
-    }
-    if (rc != 0) {
-        printf("\nFW read at offset 0x%x failed: (%s)\n",
-               offset, bec_err(rc));
-        return (0);
-    }
-    len = rhdr->bfrw_size;
-    if ((rlen < sizeof (*rhdr)) || (len == 0) ||
-        (len > rlen - sizeof (*rhdr)) || (len > fw_size - offset) ||
-        (rhdr->bfrw_offset != offset)) {
-        printf("\nFW read at offset 0x%x bad reply: "
-               "rlen=%u offset=0x%x size=%u\n",
-               offset, rlen, rhdr->bfrw_offset, len);
-        return (0);
-    }
-    return (len);
 }
 
 /*
@@ -1196,6 +1134,7 @@ static int
 power_state_show(void)
 {
     bcg_state_t state;
+    bec_id_t    id;
     uint8_t     req = BC_GET;
     uint8_t     kbd;
     uint        rlen;
@@ -1218,6 +1157,9 @@ power_state_show(void)
                power_state_names[state.bcg_power_state]);
     else
         printf("Power state     Unknown (0x%02x)\n", state.bcg_power_state);
+    /* Older BEC firmware does not report the AC poweron setting */
+    if ((fw_identify(&id) == 0) && (id.bid_features & BID_FEATURE_AC_POWERON))
+        printf("AC poweron      %s\n", state.bcg_ac_poweron ? "On" : "Off");
     printf("USB0 power      %s\n",
            (state.bcg_usb_power_state & BCG_USB_POWERED_MASK_USB0) ?
            "On" : "Off");
@@ -1405,7 +1347,10 @@ cmd_fan(int argc, char *argv[])
             goto cmd_fan_usage;
         }
     } else if (argc == 3) {
-        if (strcmp(argv[1], "maxrpm") == 0) {
+        if (strcmp(argv[1], "minspeed") == 0) {
+            req.bf_fan_op = BF_SET_SPEED_MIN;
+            max = 100;
+        } else if (strcmp(argv[1], "maxrpm") == 0) {
             req.bf_fan_op = BF_SET_RPM_MAX;
             max = 0xffff;
         } else if (strcmp(argv[1], "mintemp") == 0) {
@@ -1448,15 +1393,111 @@ cmd_fan_usage:
             printf(" %s", argv[arg]);
         printf("\n");
     }
-    printf("fan show          - show fan settings\n"
-           "fan auto          - set fan speed automatically by temperature\n"
-           "fan <num>         - set fan speed percent (0 to 100)\n"
-           "fan off           - set fan speed 0%%\n"
-           "fan on            - set fan speed 100%%\n"
-           "fan maxrpm <num>  - set maximum fan RPM\n"
-           "fan mintemp <num> - set temperature C for minimum fan speed\n"
-           "fan maxtemp <num> - set temperature C for maximum fan speed\n");
+    printf("fan show           - show fan settings\n"
+           "fan auto           - set fan speed automatically by temperature\n"
+           "fan <num>          - set fan speed percent (0 to 100)\n"
+           "fan off            - set fan speed 0%%\n"
+           "fan on             - set fan speed 100%%\n"
+           "fan minspeed <num> - set minimum fan speed percent (0 to 100)\n"
+           "fan maxrpm <num>   - set maximum fan RPM\n"
+           "fan mintemp <num>  - set temperature C for minimum fan speed\n"
+           "fan maxtemp <num>  - set temperature C for maximum fan speed\n");
     return (1);
+}
+
+/*
+ * fw_progress_start
+ * -----------------
+ * Begin display of a firmware operation progress bar.
+ */
+static uint fw_dots;
+static void
+fw_progress_start(const char *what)
+{
+    fw_dots = 0;
+    if (flag_quiet == 0) {
+        printf("%s [%*s]\r%s [", what, FW_READ_DOTS, "", what);
+        fflush(stdout);
+    }
+}
+
+/*
+ * fw_progress
+ * -----------
+ * Firmware operation progress callback (fw_progress_t), which updates the
+ * progress bar and stops the operation on user abort (^C).
+ */
+static uint
+fw_progress(uint done, uint total, void *arg)
+{
+    uint dots_now = done * FW_READ_DOTS / total;
+
+    (void) arg;
+    if ((flag_quiet == 0) && (dots_now > fw_dots)) {
+        for (; fw_dots < dots_now; fw_dots++)
+            printf(".");
+        fflush(stdout);
+    }
+    if (done == total)
+        return (0);
+    return (is_user_abort());
+}
+
+/*
+ * fw_progress_end
+ * ---------------
+ * Finish display of a firmware operation progress bar.
+ */
+static void
+fw_progress_end(uint status)
+{
+    if (flag_quiet == 0) {
+        if (status == FW_STATUS_OK)
+            printf("]");
+        printf("\n");
+    }
+}
+
+/*
+ * fw_show_failure
+ * ---------------
+ * Display the reason that a firmware operation failed, from the status
+ * returned by the bec_fw routine and the details in fw_diag.
+ */
+static void
+fw_show_failure(const char *what, uint status)
+{
+    switch (status) {
+        case FW_STATUS_OK:
+        case FW_STATUS_STOPPED:
+        case FW_STATUS_MISMATCH:
+            break;
+        case FW_STATUS_MSG:
+            printf("FW %s at offset 0x%x failed: (%s)\n",
+                   what, fw_diag.fwd_offset, bec_err(fw_diag.fwd_rc));
+            break;
+        case FW_STATUS_BAD_REPLY:
+            printf("FW %s at offset 0x%x bad reply: "
+                   "rlen=%u offset=0x%x size=%u\n", what, fw_diag.fwd_offset,
+                   fw_diag.fwd_rlen, fw_diag.fwd_roffset, fw_diag.fwd_rsize);
+            break;
+        case FW_STATUS_NO_MEM:
+            printf("Failed to allocate memory for FW %s\n", what);
+            break;
+        case FW_STATUS_NO_INFO:
+            printf("Firmware info not found in file\n");
+            break;
+        case FW_STATUS_NO_VERSION:
+            printf("Firmware version string not found in file\n");
+            break;
+        case FW_STATUS_BAD_VERSION:
+            printf("Could not parse firmware version \"%s\"\n",
+                   fw_diag.fwd_version);
+            break;
+        default:
+            printf("FW %s failed: status %u\n", what, status);
+            break;
+    }
 }
 
 /*
@@ -1474,13 +1515,9 @@ cmd_fwread(int argc, char *argv[])
     uint8_t     *rbuf;
     uint         offset;
     uint         fw_size;
-    uint         rbuf_size = sizeof (bec_fw_rw_t) + FW_READ_CHUNK;
-    uint         rlen;
     uint         len;
     uint         rc;
-    uint         retries = 0;
-    uint         dots = 0;
-    uint         dots_now;
+    uint         status = FW_STATUS_OK;
     uint64_t     time_start;
     uint64_t     time_end;
     int          errs = 0;
@@ -1502,8 +1539,7 @@ cmd_fwread(int argc, char *argv[])
             return (1);
     }
 
-    memset(&id, 0, sizeof (id));
-    rc = send_cmd_retry(BEC_CMD_ID, NULL, 0, &id, sizeof (id), &rlen);
+    rc = fw_identify(&id);
     if (rc != 0) {
         printf("BEC ID failure: (%s)\n", bec_err(rc));
         return (rc);
@@ -1514,26 +1550,27 @@ cmd_fwread(int argc, char *argv[])
         return (1);
     }
 
-    rbuf = AllocMem(rbuf_size, MEMF_PUBLIC);
+    rbuf = AllocMem(FW_READ_BUF_SIZE, MEMF_PUBLIC);
     if (rbuf == NULL) {
-        printf("Failed to allocate %u bytes\n", rbuf_size);
+        printf("Failed to allocate %u bytes\n", (uint) FW_READ_BUF_SIZE);
         return (1);
     }
 
-    if (flag_quiet == 0) {
-        printf("Reading [%*s]\rReading [", FW_READ_DOTS, "");
-        fflush(stdout);
-    }
+    memset(&fw_diag, 0, sizeof (fw_diag));
+    fw_progress_start("Reading");
     time_start = bec_time();
 
     for (offset = 0; offset < fw_size; offset += len) {
-        if (is_user_abort()) {
-            errs++;
+        if (fw_progress(offset, fw_size, NULL)) {
+            status = FW_STATUS_STOPPED;
             break;
         }
-        len = fw_read_chunk(offset, fw_size, rbuf, &retries);
+        len = fw_read_chunk(offset, fw_size, rbuf);
         if (len == 0) {
-            errs++;
+            status = (fw_diag.fwd_rc != 0) ? FW_STATUS_MSG :
+                                             FW_STATUS_BAD_REPLY;
+            printf("\n");
+            fw_show_failure("read", status);
             break;
         }
         /* Don't create the file until BEC has provided data */
@@ -1550,25 +1587,19 @@ cmd_fwread(int argc, char *argv[])
             errs++;
             break;
         }
-        dots_now = (offset + len) * FW_READ_DOTS / fw_size;
-        if ((flag_quiet == 0) && (dots_now > dots)) {
-            for (; dots < dots_now; dots++)
-                printf(".");
-            fflush(stdout);
-        }
     }
+    if (status != FW_STATUS_OK)
+        errs++;
+    if (errs == 0)
+        (void) fw_progress(fw_size, fw_size, NULL);
     time_end = bec_time();
-    if (flag_quiet == 0) {
-        if (errs == 0)
-            printf("]");
-        printf("\n");
-    }
+    fw_progress_end(errs ? FW_STATUS_STOPPED : FW_STATUS_OK);
 
     if ((fp != NULL) && (fclose(fp) != 0)) {
         printf("Close of %s failed\n", filename);
         errs++;
     }
-    FreeMem(rbuf, rbuf_size);
+    FreeMem(rbuf, FW_READ_BUF_SIZE);
 
     if (errs == 0) {
         printf("Read %u bytes of firmware to %s (%u KB/sec) in ",
@@ -1576,85 +1607,9 @@ cmd_fwread(int argc, char *argv[])
                calc_kb_sec((uint) (time_end - time_start), fw_size));
         print_us_diff(time_start, time_end);
     }
-    if (retries != 0)
-        printf("%u read retries were required\n", retries);
+    if (fw_diag.fwd_retries != 0)
+        printf("%u read retries were required\n", fw_diag.fwd_retries);
     return (errs ? 1 : 0);
-}
-
-/*
- * fw_file_identify
- * ----------------
- * Locate the firmware info structure (FW_INFO_MAGIC) in a firmware image
- * read from disk, then fill in the version, build date/time, and size
- * fields of the supplied bec_id_t from it, as BEC_CMD_ID would report
- * for that firmware.
- *
- * Returns 0 on success, 1 if the image does not appear to be valid.
- */
-static int
-fw_file_identify(const uint8_t *buf, uint buf_size, bec_id_t *id)
-{
-    uint        off;
-    uint        vptr_off;
-    uint        str_off;
-    uint        ver[2];
-    uint        date[3];
-    uint        time[3];
-    uint32_t    fi_struct_size;
-    uint32_t    fi_fw_size;
-    const char *str;
-    const char *built;
-
-    for (off = 0; off + FW_INFO_MIN_SIZE <= buf_size; off += 4) {
-        if (swap32(*ADDR32(buf + off)) != FW_INFO_MAGIC)
-            continue;
-        fi_struct_size = swap32(*ADDR32(buf + off + 4));
-        fi_fw_size     = swap32(*ADDR32(buf + off + 16));
-        if ((swap32(*ADDR32(buf + off + 8)) == STM32_FLASH_BASE + off) &&
-            (fi_struct_size >= FW_INFO_MIN_SIZE) &&
-            (fi_fw_size <= buf_size) &&
-            (off + fi_struct_size <= fi_fw_size)) {
-            break;
-        }
-    }
-    if (off + FW_INFO_MIN_SIZE > buf_size) {
-        printf("Firmware info not found in file\n");
-        return (1);
-    }
-
-    /* fi_version_str is the flash address of a pointer to version_str */
-    vptr_off = swap32(*ADDR32(buf + off + 12)) - STM32_FLASH_BASE;
-    if ((vptr_off > buf_size - 4) ||
-        ((str_off = swap32(*ADDR32(buf + vptr_off)) - STM32_FLASH_BASE) >=
-         buf_size) ||
-        (memchr(buf + str_off, '\0', buf_size - str_off) == NULL)) {
-        printf("Firmware version string not found in file\n");
-        return (1);
-    }
-
-    /* Format: "Version 1.0+ built YYYY-MM-DD HH:MM:SS" */
-    str = (const char *) buf + str_off;
-    built = strstr(str, " built ");
-    if ((sscanf(str, "Version %u.%u", &ver[0], &ver[1]) != 2) ||
-        (built == NULL) ||
-        (sscanf(built, " built %u-%u-%u %u:%u:%u", &date[0], &date[1],
-                &date[2], &time[0], &time[1], &time[2]) != 6)) {
-        printf("Could not parse firmware version \"%s\"\n", str);
-        return (1);
-    }
-
-    memset(id, 0, sizeof (*id));
-    id->bid_version[0] = ver[0];
-    id->bid_version[1] = ver[1];
-    id->bid_date[0]    = date[0] / 100;
-    id->bid_date[1]    = date[0] % 100;
-    id->bid_date[2]    = date[1];
-    id->bid_date[3]    = date[2];
-    id->bid_time[0]    = time[0];
-    id->bid_time[1]    = time[1];
-    id->bid_time[2]    = time[2];
-    id->bid_size       = fi_fw_size;
-    return (0);
 }
 
 /*
@@ -1673,22 +1628,6 @@ fw_id_show(const char *what, const bec_id_t *id)
 }
 
 /*
- * fw_id_match
- * -----------
- * Returns TRUE if the firmware identity fields of two bec_id_t match.
- */
-static int
-fw_id_match(const bec_id_t *id1, const bec_id_t *id2)
-{
-    return ((memcmp(id1->bid_version, id2->bid_version,
-                    sizeof (id1->bid_version)) == 0) &&
-            (memcmp(id1->bid_date, id2->bid_date,
-                    sizeof (id1->bid_date)) == 0) &&
-            (memcmp(id1->bid_time, id2->bid_time, 3) == 0) &&
-            (id1->bid_size == id2->bid_size));
-}
-
-/*
  * fw_file_load
  * ------------
  * Read a firmware image file into memory allocated with AllocMem() and
@@ -1703,6 +1642,7 @@ fw_file_load(const char *filename, uint8_t **fbufp, uint *fbuf_sizep,
 {
     uint8_t *fbuf;
     uint     fbuf_size;
+    uint     status;
     long     flen;
     FILE    *fp;
 
@@ -1732,7 +1672,9 @@ fw_file_load(const char *filename, uint8_t **fbufp, uint *fbuf_sizep,
     }
     fclose(fp);
 
-    if (fw_file_identify(fbuf, fbuf_size, file_id) != 0) {
+    status = fw_file_identify(fbuf, fbuf_size, file_id);
+    if (status != FW_STATUS_OK) {
+        fw_show_failure("identify", status);
         FreeMem(fbuf, fbuf_size);
         return (1);
     }
@@ -1745,14 +1687,6 @@ fw_file_load(const char *filename, uint8_t **fbufp, uint *fbuf_sizep,
     return (0);
 }
 
-/*
- * cmd_fwwrite
- * -----------
- * Write a firmware image file to the BEC. The BEC firmware updater is
- * started with BEC_CMD_FW_UNLOCK, the image is sent with BEC_CMD_FW_WRITE,
- * and BEC_CMD_FW_LOCK restarts the BEC in the new firmware, which is
- * then verified against the file with BEC_CMD_ID.
- */
 /*
  * cmd_kbdrate
  * -----------
@@ -1962,25 +1896,24 @@ cmd_kbdrx(int argc, char *argv[])
     return (0);
 }
 
+/*
+ * cmd_fwwrite
+ * -----------
+ * Write a firmware image file to the BEC. The BEC firmware updater is
+ * started with BEC_CMD_FW_UNLOCK, the image is sent with BEC_CMD_FW_WRITE,
+ * and BEC_CMD_FW_LOCK restarts the BEC in the new firmware, which is
+ * then verified against the file with BEC_CMD_ID.
+ */
 static int
 cmd_fwwrite(int argc, char *argv[])
 {
     const char  *filename;
     bec_id_t     id;
     bec_id_t     file_id;
-    bec_fw_rw_t  rhdr;
-    bec_fw_rw_t *req;
     uint8_t     *fbuf = NULL;
-    uint8_t      wbuf[sizeof (bec_fw_rw_t) + FW_WRITE_CHUNK];
     uint         fbuf_size = 0;
-    uint         offset;
-    uint         rlen;
-    uint         len;
     uint         rc;
-    uint         tries;
-    uint         retries = 0;
-    uint         dots = 0;
-    uint         dots_now;
+    uint         status;
     uint64_t     time_start;
     uint64_t     time_end;
     int          errs = 0;
@@ -1996,14 +1929,13 @@ cmd_fwwrite(int argc, char *argv[])
         return (1);
 
     /* Identify the running firmware */
-    memset(&id, 0, sizeof (id));
-    rc = send_cmd_retry(BEC_CMD_ID, NULL, 0, &id, sizeof (id), &rlen);
+    rc = fw_identify(&id);
     if (rc != 0) {
         printf("BEC ID failure: (%s)\n", bec_err(rc));
         errs++;
         goto fwwrite_end;
     }
-    in_updater = (strcmp(id.bid_serial, "Updater") == 0);
+    in_updater = fw_in_updater(&id);
     fw_id_show(in_updater ? "Updater" : "Running", &id);
     fw_id_show("File", &file_id);
 
@@ -2016,95 +1948,35 @@ cmd_fwwrite(int argc, char *argv[])
     if (in_updater) {
         printf("BEC firmware updater is already running\n");
     } else {
-        rc = send_cmd(BEC_CMD_FW_UNLOCK, NULL, 0, NULL, 0, NULL);
-        Delay(2);
-        if (rc != 0) {
-            printf("BEC FW unlock failure: (%s)\n", bec_err(rc));
-            errs++;
-            goto fwwrite_end;
-        }
-        memset(&id, 0, sizeof (id));
-        rc = send_cmd_retry(BEC_CMD_ID, NULL, 0, &id, sizeof (id), &rlen);
-        if (rc != 0) {
-            printf("BEC ID failure after unlock: (%s)\n", bec_err(rc));
-            errs++;
-            goto fwwrite_end;
-        }
-        if (strcmp(id.bid_serial, "Updater") != 0) {
+        status = fw_updater_start(&id);
+        if (status == FW_STATUS_NO_UPDATER) {
             printf("BEC firmware updater did not start (serial \"%s\")\n",
                    id.bid_serial);
+            errs++;
+            goto fwwrite_end;
+        } else if (status != FW_STATUS_OK) {
+            printf("BEC FW unlock failure: (%s)\n", bec_err(fw_diag.fwd_rc));
             errs++;
             goto fwwrite_end;
         }
     }
 
-    if (flag_quiet == 0) {
-        printf("Writing [%*s]\rWriting [", FW_READ_DOTS, "");
-        fflush(stdout);
-    }
+    fw_progress_start("Writing");
     /*
      * AmigaOS time can't be used here, as the keyboard message interface
      * disables interrupts for most of each transfer.
      */
     time_start = bec_time();
-
-    req = (bec_fw_rw_t *) wbuf;
-    for (offset = 0; offset < file_id.bid_size; offset += len) {
-        if (is_user_abort()) {
-            errs++;
-            break;
-        }
-        len = file_id.bid_size - offset;
-        if (len > FW_WRITE_CHUNK)
-            len = FW_WRITE_CHUNK;
-        memset(req, 0, sizeof (*req));
-        req->bfrw_offset = offset;
-        req->bfrw_size = len;
-        memcpy(wbuf + sizeof (*req), fbuf + offset, len);
-
-        for (tries = 0; tries < FW_WRITE_RETRIES; tries++) {
-            bec_rx_timeout = 600;  // Added timeout for sector erase
-            rc = send_cmd_retry(BEC_CMD_FW_WRITE, wbuf, sizeof (*req) + len,
-                                &rhdr, sizeof (rhdr), &rlen);
-            bec_rx_timeout = 0;  // Added timeout for sector erase
-            if (rc == 0)
-                break;
-            retries++;
-            if (flag_debug)
-                printf("\nFW write at offset 0x%x retry: (%s)\n",
-                       offset, bec_err(rc));
-        }
-        if (rc != 0) {
-            printf("\nFW write at offset 0x%x failed: (%s)\n",
-                   offset, bec_err(rc));
-            errs++;
-            break;
-        }
-        if ((rlen < sizeof (rhdr)) || (rhdr.bfrw_offset != offset) ||
-            (rhdr.bfrw_size != len)) {
-            printf("\nFW write at offset 0x%x bad reply: "
-                   "rlen=%u offset=0x%x size=%u\n",
-                   offset, rlen, rhdr.bfrw_offset, rhdr.bfrw_size);
-            errs++;
-            break;
-        }
-        dots_now = (offset + len) * FW_READ_DOTS / file_id.bid_size;
-        if ((flag_quiet == 0) && (dots_now > dots)) {
-            for (; dots < dots_now; dots++)
-                printf(".");
-            fflush(stdout);
-        }
-    }
+    status = fw_write_image(fbuf, file_id.bid_size, fw_progress, NULL);
     time_end = bec_time();
-    if (flag_quiet == 0) {
-        if (errs == 0)
-            printf("]");
-        printf("\n");
-    }
-    if (retries != 0)
-        printf("%u write retries were required\n", retries);
-    if (errs != 0) {
+    fw_progress_end(status);
+    fw_show_failure("write", status);
+
+    if (fw_diag.fwd_retries != 0)
+        printf("%u write retries were required\n", fw_diag.fwd_retries);
+    if (status != FW_STATUS_OK) {
         printf("Firmware write incomplete; BEC updater is still running\n");
+        errs++;
         goto fwwrite_end;
     }
     printf("Wrote %u bytes of firmware from %s", file_id.bid_size, filename);
@@ -2117,32 +1989,13 @@ cmd_fwwrite(int argc, char *argv[])
     }
 
     /* Restart BEC in the new firmware */
-    rc = send_cmd(BEC_CMD_FW_LOCK, NULL, 0, NULL, 0, NULL);
-    if (rc != 0) {
-        printf("BEC FW lock failure: (%s)\n", bec_err(rc));
-        errs++;
-        goto fwwrite_end;
-    }
-
-    /* BEC needs time to reboot */
-    Delay(5);  // 100 msec
-
-    /* Wait for the new firmware to start, up to about 10 more seconds */
-    for (tries = 0; tries < 50; tries++) {
-        if (tries > 0)
-            Delay(2);
-        memset(&id, 0, sizeof (id));
-        rc = send_cmd(BEC_CMD_ID, NULL, 0, &id, sizeof (id), &rlen);
-        if ((rc == 0) && (strcmp(id.bid_serial, "Updater") != 0))
-            break;
-    }
-    if (rc != 0) {
-        printf("BEC ID failure after update: (%s)\n", bec_err(rc));
-        errs++;
-        goto fwwrite_end;
-    }
-    if (strcmp(id.bid_serial, "Updater") == 0) {
+    status = fw_updater_finish(&id);
+    if (status == FW_STATUS_IN_UPDATER) {
         printf("BEC is still running the firmware updater\n");
+        errs++;
+        goto fwwrite_end;
+    } else if (status != FW_STATUS_OK) {
+        printf("BEC failure after update: (%s)\n", bec_err(fw_diag.fwd_rc));
         errs++;
         goto fwwrite_end;
     }
@@ -2175,20 +2028,10 @@ cmd_fwverify(int argc, char *argv[])
     bec_id_t     id;
     bec_id_t     file_id;
     uint8_t     *fbuf;
-    uint8_t     *rbuf;
     uint         fbuf_size;
-    uint         rbuf_size = sizeof (bec_fw_rw_t) + FW_READ_CHUNK;
     uint         fw_size;
-    uint         offset;
-    uint         pos;
-    uint         len;
-    uint         rlen;
     uint         rc;
-    uint         retries = 0;
-    uint         miscompares = 0;
-    uint         first_bad = 0;
-    uint         dots = 0;
-    uint         dots_now;
+    uint         status;
     uint64_t     time_start;
     uint64_t     time_end;
     int          errs = 0;
@@ -2204,8 +2047,7 @@ cmd_fwverify(int argc, char *argv[])
         return (1);
     fw_size = file_id.bid_size;
 
-    memset(&id, 0, sizeof (id));
-    rc = send_cmd_retry(BEC_CMD_ID, NULL, 0, &id, sizeof (id), &rlen);
+    rc = fw_identify(&id);
     if (rc != 0) {
         printf("BEC ID failure: (%s)\n", bec_err(rc));
         errs++;
@@ -2216,7 +2058,7 @@ cmd_fwverify(int argc, char *argv[])
      * The updater reports its own version and build date/time, but the
      * size of the firmware in flash, so only the size can be checked.
      */
-    in_updater = (strcmp(id.bid_serial, "Updater") == 0);
+    in_updater = fw_in_updater(&id);
     fw_id_show(in_updater ? "Updater" : "Running", &id);
     fw_id_show("File", &file_id);
     if (in_updater ? (id.bid_size != fw_size) : !fw_id_match(&id, &file_id)) {
@@ -2225,57 +2067,22 @@ cmd_fwverify(int argc, char *argv[])
         goto fwverify_end;
     }
 
-    rbuf = AllocMem(rbuf_size, MEMF_PUBLIC);
-    if (rbuf == NULL) {
-        printf("Failed to allocate %u bytes\n", rbuf_size);
-        errs++;
-        goto fwverify_end;
-    }
-
-    if (flag_quiet == 0) {
-        printf("Verifying [%*s]\rVerifying [", FW_READ_DOTS, "");
-        fflush(stdout);
-    }
+    fw_progress_start("Verifying");
     time_start = bec_time();
-
-    for (offset = 0; offset < fw_size; offset += len) {
-        if (is_user_abort()) {
-            errs++;
-            break;
-        }
-        len = fw_read_chunk(offset, fw_size, rbuf, &retries);
-        if (len == 0) {
-            errs++;
-            break;
-        }
-        for (pos = 0; pos < len; pos++) {
-            if (rbuf[sizeof (bec_fw_rw_t) + pos] != fbuf[offset + pos]) {
-                if (miscompares++ == 0)
-                    first_bad = offset + pos;
-            }
-        }
-        dots_now = (offset + len) * FW_READ_DOTS / fw_size;
-        if ((flag_quiet == 0) && (dots_now > dots)) {
-            for (; dots < dots_now; dots++)
-                printf(".");
-            fflush(stdout);
-        }
-    }
+    status = fw_verify_image(fbuf, fw_size, fw_progress, NULL);
     time_end = bec_time();
-    if (flag_quiet == 0) {
-        if (errs == 0)
-            printf("]");
-        printf("\n");
-    }
-    FreeMem(rbuf, rbuf_size);
+    fw_progress_end((status == FW_STATUS_MISMATCH) ? FW_STATUS_OK : status);
+    fw_show_failure("read", status);
 
-    if (retries != 0)
-        printf("%u read retries were required\n", retries);
-    if (errs != 0) {
-        printf("Firmware verify incomplete\n");
-    } else if (miscompares != 0) {
+    if (fw_diag.fwd_retries != 0)
+        printf("%u read retries were required\n", fw_diag.fwd_retries);
+    if (status == FW_STATUS_MISMATCH) {
         printf("BEC firmware does not match %s: %u bytes differ, "
-               "first at offset 0x%x\n", filename, miscompares, first_bad);
+               "first at offset 0x%x\n", filename, fw_diag.fwd_miscompares,
+               fw_diag.fwd_first_bad);
+        errs++;
+    } else if (status != FW_STATUS_OK) {
+        printf("Firmware verify incomplete\n");
         errs++;
     } else {
         printf("Verified %u bytes of firmware with %s (%u KB/sec) in ",

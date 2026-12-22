@@ -62,6 +62,8 @@ $(eval $(call RELEASE_IT,amiga/apciscan,amiga/apciscan))
 $(eval $(call RELEASE_IT,amiga/bec,amiga/bec))
 $(eval $(call RELEASE_IT,amiga/becky,amiga/Becky))
 $(eval $(call RELEASE_IT,amiga/Becky.info,amiga/Becky.info))
+$(eval $(call RELEASE_IT,amiga/bectool,amiga/BECTool))
+$(eval $(call RELEASE_IT,amiga/bectool.info,amiga/BECTool.info))
 $(eval $(call RELEASE_IT,amiga/welcome,amiga/welcome))
 $(eval $(call RELEASE_IT,amiga/program_flash,amiga/program_flash))
 $(eval $(call RELEASE_IT,amiga/pci,amiga/pci))
@@ -131,6 +133,6 @@ $(RELEASE_DIRS):
 # Suppress make's built-in implicit rules for amiga binaries so they don't get
 # rebuilt with the host compiler (cc) instead of the cross-compiler.
 # These are built by the amiga sub-make via build-amiga.
-amiga/apciaconf amiga/apciflash amiga/apcirom amiga/apciscan amiga/bec amiga/becky: ;
+amiga/apciaconf amiga/apciflash amiga/apcirom amiga/apciscan amiga/bec amiga/becky amiga/bectool amiga/bectool.info: ;
 
 .PHONY: build-sw build-fw build-amiga clean-sw clean-fw clean-amiga all clean release populating

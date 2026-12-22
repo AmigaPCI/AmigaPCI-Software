@@ -5,6 +5,7 @@
 BEC_PROG     := bec
 BECKY_PROG   := becky
 BEC_TOOL     := bectool
+BEC_TOOL_INFO := bectool.info
 FLASH_PROG   := apciflash
 ACONF_PROG   := apciaconf
 ASCAN_PROG   := apciscan
@@ -16,7 +17,7 @@ BECFS_PROG   := becfs
 BECFSROM_PROG := becfsrom
 BECFSROM_PROG_D := becfsrom_d
 
-ALL_PROGS    := $(BEC_PROG) $(BECKY_PROG) $(FLASH_PROG) $(ACONF_PROG) $(ASCAN_PROG) $(PCI_PROG) $(APCIROM_PROG) $(WELCOME_PROG) $(LINETEST_PROG) \
+ALL_PROGS    := $(BEC_PROG) $(BECKY_PROG) $(BEC_TOOL) $(BEC_TOOL_INFO) $(FLASH_PROG) $(ACONF_PROG) $(ASCAN_PROG) $(PCI_PROG) $(APCIROM_PROG) $(WELCOME_PROG) $(LINETEST_PROG) \
 		$(BECFS_PROG) $(BECFSROM_PROG) $(BECFSROM_PROG_D)
 
 OBJDIR       := objs
@@ -26,8 +27,10 @@ BECFS_OBJDIR := objs.becfs
 BECFSROM_OBJDIR := objs.becfsrom
 BECFSROM_OBJDIR_D := objs.becfsrom_d
 CRC32_C      := ../fw/crc32.c
-BEC_SRCS     := bec.c becmsg.c $(CRC32_C)
-BEC_HDRS     := becmsg.h ../fw/crc32.h ../fw/bec_cmd.h
+BEC_SRCS     := bec.c bec_fw.c becmsg.c $(CRC32_C)
+BEC_HDRS     := becmsg.h bec_fw.h ../fw/crc32.h ../fw/bec_cmd.h
+BECTOOL_SRCS := bectool.c bec_fw.c becmsg.c $(CRC32_C)
+BECTOOL_HDRS := becmsg.h bec_fw.h ../fw/crc32.h ../fw/bec_cmd.h
 BECKY_SRCS   := becky.c becmsg.c $(CRC32_C)
 BECKY_HDRS   := becmsg.h ../fw/crc32.h ../fw/bec_cmd.h \
 	        ../fw/amiga_kbd_codes.h ../fw/hid_kbd_codes.h
@@ -115,6 +118,7 @@ endef
 
 $(foreach SRCFILE,$(BEC_SRCS),$(eval $(call DEPEND_SRC,$(SRCFILE),$(BEC_OBJDIR),BEC_OBJS)))
 $(foreach SRCFILE,$(BECKY_SRCS),$(eval $(call DEPEND_SRC,$(SRCFILE),$(BEC_OBJDIR),BECKY_OBJS)))
+$(foreach SRCFILE,$(BECTOOL_SRCS),$(eval $(call DEPEND_SRC,$(SRCFILE),$(BEC_OBJDIR),BECTOOL_OBJS)))
 $(foreach SRCFILE,$(FLASH_SRCS),$(eval $(call DEPEND_SRC,$(SRCFILE),$(OBJDIR),FLASH_OBJS)))
 $(foreach SRCFILE,$(ACONF_SRCS),$(eval $(call DEPEND_SRC,$(SRCFILE),$(OBJDIR),ACONF_OBJS)))
 $(foreach SRCFILE,$(ASCAN_SRCS),$(eval $(call DEPEND_SRC,$(SRCFILE),$(OBJDIR),ASCAN_OBJS)))
@@ -126,11 +130,13 @@ $(foreach SRCFILE,$(BECFS_SRCS),$(eval $(call DEPEND_SRC,$(SRCFILE),$(BECFS_OBJD
 $(foreach SRCFILE,$(BECFSROM_SRCS) rom_end.c,$(eval $(call DEPEND_SRC,$(SRCFILE),$(BECFSROM_OBJDIR),BECFSROM_OBJS)))
 $(foreach SRCFILE,$(BECFSROM_SRCS) printf.c rom_end.c,$(eval $(call DEPEND_SRC,$(SRCFILE),$(BECFSROM_OBJDIR_D),BECFSROM_OBJS_D)))
 
-OBJS := $(sort $(BEC_OBJS) $(BECKY_OBJS) $(FLASH_OBJS) $(ACONF_OBJS) $(ASCAN_OBJS) $(PCI_OBJS) $(APCIROM_OBJS) $(WELCOME_OBJS) $(LINETEST_OBJS) $(BECFS_OBJS) $(BECFSROM_OBJS) $(BECFSROM_OBJS_D))
+OBJS := $(sort $(BEC_OBJS) $(BECKY_OBJS) $(BECTOOL_OBJS) $(FLASH_OBJS) $(ACONF_OBJS) $(ASCAN_OBJS) $(PCI_OBJS) $(APCIROM_OBJS) $(WELCOME_OBJS) $(LINETEST_OBJS) $(BECFS_OBJS) $(BECFSROM_OBJS) $(BECFSROM_OBJS_D))
 
 $(BEC_OBJS): $(BEC_HDRS) | $(BEC_OBJDIR)
 $(BEC_OBJS): CFLAGS := $(filter-out -mcpu=68060,$(CFLAGS)) $(CPU_68000)
 $(BECKY_OBJS): $(BECKY_HDRS) | $(BEC_OBJDIR)
+$(BECTOOL_OBJS): $(BECTOOL_HDRS) | $(BEC_OBJDIR)
+$(BECTOOL_OBJS): CFLAGS := $(filter-out -mcpu=68060,$(CFLAGS)) $(CPU_68000)
 $(BECKY_OBJS): CFLAGS := $(filter-out -mcpu=68060,$(CFLAGS)) $(CPU_68000)
 $(FLASH_OBJS): $(FLASH_HDRS)
 $(ACONF_OBJS): $(ACONF_HDRS)
@@ -173,10 +179,15 @@ $(FLASH_PROG): $(FLASH_OBJS)
 $(ACONF_PROG): $(ACONF_OBJS)
 $(ASCAN_PROG): $(ASCAN_OBJS)
 $(PCI_PROG): $(PCI_OBJS)
-$(BEC_TOOL): $(BEC_OBJS)
+$(BEC_TOOL): $(BECTOOL_OBJS)
 $(APCIROM_PROG): $(APCIROM_OBJS) apcirom.ld
 $(WELCOME_PROG): $(WELCOME_OBJS)
 $(LINETEST_PROG): $(LINETEST_OBJS)
+
+# Workbench icon for BECTool
+$(BEC_TOOL_INFO): gen_bectool_info.py
+	@echo Building $@
+	$(QUIET)python3 $< $@
 
 $(BEC_PROG) $(BEC_TOOL) $(BECKY_PROG): LDFLAGS = -Xlinker -Map=$(BEC_OBJDIR)/$@.map -Wa,-a > $(BEC_OBJDIR)/$@_prog.lst -mcrt=clib2 -lgcc -lc -lamiga $(CPU_68000)
 

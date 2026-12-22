@@ -39,7 +39,8 @@
 #define BEC_CMD_LOOPBACK     0x06  // Reply with (exact) sent message
 #define BEC_CMD_CONS_OUTPUT  0x07  // Receive STM32 console output
 #define BEC_CMD_CONS_INPUT   0x08  // Send STM32 console input keystrokes
-#define BEC_CMD_SET          0x09  // Set config value
+#define BEC_CMD_SET          0x09  // Set config value: NUL-terminated setting
+                                   // name ("name") then NUL-terminated value
 #define BEC_CMD_GET          0x0a  // Get config value
 #define BEC_CMD_SET_MAP      0x0b  // Set map (keyboard, mouse, etc, macros)
 #define BEC_CMD_GET_MAP      0x0c  // Get map (keyboard, mouse, etc, macros)
@@ -119,7 +120,7 @@ typedef struct {
     uint16_t bid_features;         // Available features
     uint16_t bid_rev;              // Protocol revision (00.01)
     char     bid_name[16];         // Unique name for this board
-    uint8_t  bid_board_type;       // Board type (0=APCI, 1=APCIDev, 2=KeyJAM)
+    uint8_t  bid_board_type;       // Board type (1=APCI, 2=APCIDev, 3=KeyJAM)
     uint8_t  bid_board_rev;        // Board revision
     uint8_t  bid_unused1[2];       // Unused space
     uint32_t bid_size;             // Firmware total size in bytes
@@ -128,6 +129,7 @@ typedef struct {
 
 #define BID_FEATURE_CAN_FW_UPDATE 0x0001  // Can do firmware update
 #define BID_FEATURE_FW_UPDATE     0x0002  // Running firmware updater
+#define BID_FEATURE_AC_POWERON    0x0004  // BC_GET reports bcg_ac_poweron
 
 /*
  * The below structure is used for request / response of the following commands:
@@ -232,7 +234,9 @@ typedef struct {
     uint8_t  bcg_usb_joysticks;     // Connected USB joystick count
     uint8_t  bcg_hid_enabled;       // HID mouse override enabled
     uint8_t  bcg_amiga_kbd_state;   // Amiga keyboard state
-    uint8_t  bcg_unused[9];         // Unused space
+    uint8_t  bcg_ac_poweron;        // Power on when AC restored (valid if
+                                    // BID_FEATURE_AC_POWERON is reported)
+    uint8_t  bcg_unused[8];         // Unused space
 } bcg_state_t;
 
 #define BGC_POWER_STATE_INITIAL      0x00   // Power state is initiallizing
