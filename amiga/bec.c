@@ -641,7 +641,7 @@ bec_test_loopback_perf(void)
         if (rc == BEC_CMD_LOOPBACK) {
             rc = 0;
         } else {
-            printf("FAIL: (%s) at pass %u\n", bec_err(rc), cur);
+            printf("FAIL: (%s) at loopback pass %u\n", bec_err(rc), cur);
             if (flag_debug) {
                 dump_memory(rxbuf, lb_size, DUMP_VALUE_UNASSIGNED);
             }

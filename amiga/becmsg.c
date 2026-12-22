@@ -301,6 +301,33 @@ cmd_flush(uint long_flush)
     }
 }
 
+/*
+ * RTC message interface and other users of the clock
+ * --------------------------------------------------
+ * BEC messages go through two otherwise unused registers of RP5C01 register
+ * bank 1, so the mode register must select that bank during a message.
+ * Other tasks access the clock registers (AmigaOS battclock.resource reads
+ * and sets the time in bank 0), and one of them could have been preempted
+ * in the middle of its access when a BEC message is sent. If the bank were
+ * left changed, the rest of that task's clock access would go to the wrong
+ * registers. The mode register is therefore saved before selecting bank 1,
+ * and restored before task switching is allowed again. The timer enable
+ * and alarm enable bits are not changed, as the BEC takes the setting of
+ * timer enable as the completion of a clock update.
+ */
+#define RTC_MSG_BEGIN(mode)                                             \
+    do {                                                                \
+        Forbid();                                                       \
+        (mode) = RTC_REG(RP_MODE) & 0xf;                                \
+        RTC_REG(RP_MODE) = ((mode) & (RP_MODE_TIMER_EN |                \
+                                      RP_MODE_ALARM_EN)) | RP_MODE_M1;  \
+    } while (0)
+#define RTC_MSG_END(mode)                                               \
+    do {                                                                \
+        RTC_REG(RP_MODE) = (mode);                                      \
+        Permit();                                                       \
+    } while (0)
+
 static uint
 send_rtc_cmd(uint8_t cmd, void *arg, uint16_t arglen,
              void *reply, uint replymax, uint *replyalen)
@@ -317,9 +344,9 @@ send_rtc_cmd(uint8_t cmd, void *arg, uint16_t arglen,
     uint32_t crc;
     uint32_t got_crc;
     uint32_t calc_crc;
+    uint8_t  mode;
 
-    Forbid();
-    RTC_REG(RP_MODE) = RP_MODE_M1 | RP_MODE_TIMER_EN;
+    RTC_MSG_BEGIN(mode);
     rtc_delay();
     send_nibble_hi(bec_magic[0]);
     send_nibble_lo(bec_magic[1]);
@@ -337,8 +364,14 @@ send_rtc_cmd(uint8_t cmd, void *arg, uint16_t arglen,
     send_byte(crc >> 16);
     send_byte(crc >> 8);
     send_byte(crc);
-    Permit();
-    Forbid();
+
+    /*
+     * Give other tasks a chance to run while the BEC processes the message.
+     * One of them might access the clock, so the mode register is restored
+     * for it here, and then captured again.
+     */
+    RTC_MSG_END(mode);
+    RTC_MSG_BEGIN(mode);
 
     /* Wait for reply */
     timeout = (bec_rtc_probe_ms ? bec_rtc_probe_ms
@@ -352,7 +385,7 @@ send_rtc_cmd(uint8_t cmd, void *arg, uint16_t arglen,
             if (timeout > diff) {
                 timeout -= diff;
             } else {
-                Permit();
+                RTC_MSG_END(mode);
                 return (BEC_STATUS_TIMEOUT);
             }
         }
@@ -377,7 +410,7 @@ send_rtc_cmd(uint8_t cmd, void *arg, uint16_t arglen,
                 printf(" %x", got_magic[pos]);
             printf("\n");
         }
-        Permit();
+        RTC_MSG_END(mode);
         return (BEC_STATUS_BADMAGIC);
     }
 
@@ -396,7 +429,7 @@ send_rtc_cmd(uint8_t cmd, void *arg, uint16_t arglen,
         *replyalen = msglen;
 
     if (msglen > replymax) {
-        Permit();
+        RTC_MSG_END(mode);
         return (BEC_STATUS_REPLYLEN); // Too long; truncated
     }
 
@@ -405,13 +438,15 @@ send_rtc_cmd(uint8_t cmd, void *arg, uint16_t arglen,
     got_crc |= (get_byte() << 16);
     got_crc |= (get_byte() << 8);
     got_crc |= get_byte();
-    Permit();
 
     calc_crc = crc32(0, &status, 1);
     calc_crc = crc32(calc_crc, &msglen, 2);
     calc_crc = crc32(calc_crc, replybuf, msglen);
+    if (calc_crc != got_crc)
+        cmd_flush(0);  // While the message register bank is still selected
+    RTC_MSG_END(mode);
+
     if (calc_crc != got_crc) {
-        cmd_flush(0);
         if (flag_debug) {
             printf("Bad CRC %08x != calc %08x rc=%x l=%x\n",
                    got_crc, calc_crc, status, msglen);

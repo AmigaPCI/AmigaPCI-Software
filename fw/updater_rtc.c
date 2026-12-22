@@ -311,10 +311,14 @@ exti0_isr(void)
                         rtc_data[1][0x7]  = 0;  // 1-day alarm
                         rtc_data[1][0x8]  = 0;  // 10-day alarm
                     }
-                    if (data & BIT(1)) {
-                        /* Reset cascade register triggered */
-                        amigartc_reset();
-                    }
+                    /*
+                     * BIT(1) resets the RP5C01 divider stages for second
+                     * and smaller units, which have no state to reset here.
+                     * AmigaOS (battclock.resource) sets this bit every time
+                     * it writes the clock, so it must not be handled as a
+                     * reset of the Amiga: amigartc_reset() discards a BEC
+                     * message reply which the Amiga has not yet read.
+                     */
                     break;
             }
 
@@ -428,7 +432,16 @@ amigartc_poll(void)
         uart_puts(" of ");
         uart_puthex(bec_msg_out_max / 2);
         uart_putchar('\n');
+        /*
+         * Discard the reply, including the part of it which is presented
+         * in the message registers. Otherwise the Amiga would find the
+         * start of this stale reply when it polls for its next one.
+         */
+        nvic_disable_irq(NVIC_EXTI0_IRQ);
         bec_msg_out = 0;
+        rtc_data[1][RP_MAGIC_HI] = 0;
+        rtc_data[1][RP_MAGIC_LO] = 0;
+        nvic_enable_irq(NVIC_EXTI0_IRQ);
     }
 }
 
