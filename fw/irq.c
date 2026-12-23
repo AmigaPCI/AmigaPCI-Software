@@ -445,7 +445,7 @@ void tamper_isr(void) __attribute__((alias("unknown_handler")));
 void flash_isr(void) __attribute__((alias("unknown_handler")));
 void rcc_isr(void) __attribute__((alias("unknown_handler")));
 // void exti0_isr(void) __attribute__((alias("unknown_handler")));
-void exti1_isr(void) __attribute__((alias("unknown_handler")));
+// void exti1_isr(void) __attribute__((alias("unknown_handler")));
 void exti2_isr(void) __attribute__((alias("unknown_handler")));
 void exti3_isr(void) __attribute__((alias("unknown_handler")));
 void exti4_isr(void) __attribute__((alias("unknown_handler")));

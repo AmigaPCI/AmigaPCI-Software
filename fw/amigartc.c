@@ -307,6 +307,9 @@ volatile uint32_t rtc_isr_h_count;
  */
 static volatile uint8_t reply_expect_lo;
 
+/* A complete message is waiting for exti1_isr() */
+static volatile uint8_t bec_msg_fast_pending;
+
 /*
  * reply_advance() steps the outbound message to the next byte and pre-loads its
  * two nibbles into the magic registers. Shared by the low-nibble read (when its
@@ -477,11 +480,14 @@ exti0_isr(void)
                                             BEC_MSG_CRC_LEN +
                                             ((bec_msg_inbuf[3] << 8) |
                                              bec_msg_inbuf[4]);
-                            msg_source = 0;
-                            if ((bec_msg_in / 2 >= expected) &&
-                                msg_process_fast()) {
-                                bec_msg_in = 0;
-                                bec_msg_in_timeout = 0;
+                            if (bec_msg_in / 2 >= expected) {
+                                /*
+                                 * Message complete. It is not processed
+                                 * here: see exti1_isr().
+                                 */
+                                bec_msg_fast_pending = 1;
+                                NVIC_ISPR(NVIC_EXTI1_IRQ / 32) =
+                                    1U << (NVIC_EXTI1_IRQ % 32);
                             }
                         }
                     }
@@ -584,6 +590,42 @@ exti0_isr(void)
 
     if (!keep_driving)
         set_rtc_dx_input();  // Stop driving data pins
+}
+
+/*
+ * exti1_isr() processes a complete message from the Amiga (those commands
+ * which can be handled without the main loop). It is not an interrupt from
+ * a pin: exti0_isr() sets it pending when the last nibble of a message
+ * arrives, so that it runs as soon as exti0_isr() returns, at a lower
+ * priority.
+ *
+ * The message must not be processed in exti0_isr() itself, as RP5C01
+ * accesses are not serviced during that time (the CRC of a large message
+ * takes a while), and the Amiga does not wait: right after the last nibble
+ * it restores the RP5C01 mode register, and then reads and writes it again
+ * before polling for the reply. A missed read gave the Amiga whatever was
+ * on the undriven data bus as the mode register value, which it would
+ * later "restore": the wrong register bank, the alarm enabled or the clock
+ * stopped. The interrupt which was left pending by those accesses was
+ * then serviced when the bus held a later access (or none), and could
+ * store a value in the wrong register, such as an alarm register.
+ */
+void
+exti1_isr(void)
+{
+    if (bec_msg_fast_pending == 0)
+        return;
+
+    msg_source = 0;
+    if (msg_process_fast()) {
+        /*
+         * The Amiga does not send its next message before it has read
+         * the reply, which takes far longer than getting here.
+         */
+        bec_msg_in = 0;
+        bec_msg_in_timeout = 0;
+    }
+    bec_msg_fast_pending = 0;
 }
 
 /*
@@ -965,7 +1007,9 @@ amigartc_msg_poll(void)
     if (bec_msg_in >= (BEC_MSG_HDR_LEN + BEC_MSG_CRC_LEN) * 2) {
         uint expected = BEC_MSG_HDR_LEN + BEC_MSG_CRC_LEN +
                         ((bec_msg_inbuf[3] << 8) | bec_msg_inbuf[4]);
-        if (bec_msg_in >= expected * 2) {
+        if (bec_msg_fast_pending) {
+            /* exti1_isr() has not looked at this message yet */
+        } else if (bec_msg_in >= expected * 2) {
             /*
              * msg_process_slow() may run main_poll() (USB storage I/O
              * for file requests), which comes back here. The message is
@@ -1153,6 +1197,10 @@ amigartc_init(void)
     rcc_periph_clock_enable(RCC_SYSCFG);
 
     nvic_set_priority(NVIC_EXTI0_IRQ, 0x10);
+
+    /* Message processing: below EXTI0, above USB (see exti1_isr) */
+    nvic_set_priority(NVIC_EXTI1_IRQ, 0x20);
+    nvic_enable_irq(NVIC_EXTI1_IRQ);
 #ifdef RESPOND_AS_RP5C01
     nvic_enable_irq(NVIC_EXTI0_IRQ);
 #endif
