@@ -594,6 +594,22 @@ kbd_drain(void)
             break;
 }
 
+#define CUSTOM_INTREQR    VADDR16(0x00dff01e)  // Interrupt request (read)
+#define CUSTOM_INTF_PORTS 0x0008               // CIA-A and expansion (level 2)
+#define KBD_BUSY_POLLS    4000  // At least 45 ms (11 usec or more per poll)
+#define KBD_KEY_USEC      1000  // Wait for a keystroke after a reply
+
+/*
+ * kbd_yield is set when the BEC firmware handles BEC_CMD_KBD_YIELD: every
+ * request then has that bit set, and when the reply status has
+ * BEC_STATUS_KBD_KEY, the BEC sends one keystroke right after the reply.
+ * This lets keystrokes through while messages are sent back to back (the
+ * BEC otherwise holds them until the message interface is idle, and a
+ * key up which is held for long makes the key repeat).
+ */
+static uint8_t kbd_yield;
+static uint8_t kbd_yield_count;  // Messages sent since kbd_yield was cleared
+
 static uint
 send_kbd_cmd(uint8_t cmd, void *arg, uint16_t arglen,
          void *reply, uint replymax, uint *replyalen)
@@ -610,6 +626,10 @@ send_kbd_cmd(uint8_t cmd, void *arg, uint16_t arglen,
     uint32_t calc_crc = 0;
     uint16_t msglen = 0;
     uint     receive_good = 0;
+    uint     key_follows = 0;
+
+    if (kbd_yield)
+        cmd |= BEC_CMD_KBD_YIELD;
 
     /*
      * Compute the CRC before sending: on a 68000, the CRC of a large
@@ -621,8 +641,29 @@ send_kbd_cmd(uint8_t cmd, void *arg, uint16_t arglen,
     crc = crc32(crc, &arglen, 2);
     crc = crc32(crc, argbuf, arglen);
 
-    Disable();
-    uint8_t cra     = *CIAA_CRA;
+    /*
+     * Don't take over the serial port while keyboard.device has work
+     * pending: a keystroke which has arrived but whose interrupt has not
+     * been serviced yet would be dropped below (the BEC then takes the
+     * start of this message as the keystroke's handshake, so the keystroke
+     * is lost; a lost key up makes the key repeat until another key is
+     * pressed), and a handshake in progress (serial port in output mode)
+     * may be timed by keyboard.device with CIA-A timer A, which is
+     * borrowed below. Let the interrupts run first. This is bounded, in
+     * case another device holds the PORTS interrupt or a program left the
+     * serial port in output mode.
+     */
+    uint8_t cra;
+    for (uint polls = 0; ; polls++) {
+        Disable();
+        cra = *CIAA_CRA;
+        if ((polls >= KBD_BUSY_POLLS) ||
+            (((cra & CIA_CRA_SPMOD) == 0) &&
+             ((*CUSTOM_INTREQR & CUSTOM_INTF_PORTS) == 0)))
+            break;
+        Enable();
+        cia_spin(8);  // About 11 usec
+    }
     uint8_t ciatalo = *CIAA_TALO;
     uint8_t ciatahi = *CIAA_TAHI;
 
@@ -746,16 +787,32 @@ kbd_receive_fail:
         calc_crc = crc32(calc_crc, replybuf, msglen);
         if (calc_crc != got_crc)
             kbd_drain();
+        else if (status & BEC_STATUS_KBD_KEY)
+            key_follows = 1;
     }
 
 kbd_receive_end:
     *CIAA_CRA = cra;  // Restore Serial port
-    cia_spin(100);
-    (void) *CIAA_SDR;
-    (void) *CIAA_ICR;
+    if (key_follows) {
+        /*
+         * The BEC sends one keystroke right after this reply: it starts
+         * 100 usec after the reply and takes about 500 usec. Wait until
+         * it has arrived, and leave it (and its CIA-A interrupt, which
+         * must not be read here as that would clear it) for
+         * keyboard.device. The next message waits for the handshake to
+         * end (see above). The PORTS interrupt request can't be used to
+         * tell when the keystroke has arrived, as other devices share it.
+         */
+        cia_spin(CIA_USEC(KBD_KEY_USEC));
+    } else {
+        cia_spin(100);
+        (void) *CIAA_SDR;
+        (void) *CIAA_ICR;
+    }
     Enable();
 
     if (receive_good) {
+        status &= ~BEC_STATUS_KBD_KEY;
         if (msglen > replymax)
             return (BEC_STATUS_REPLYLEN);  // Truncated: can't check CRC
         if (calc_crc != got_crc) {
@@ -803,6 +860,8 @@ determine_msg_interface(void)
             rc = send_kbd_cmd(BEC_CMD_KBD_RATE, &rate, 1, NULL, 0, &replylen);
             if ((rc == BEC_STATUS_OK) || (rc == BEC_STATUS_UNKCMD)) {
                 kbd_rx_reduced = 1;
+                if (rc == BEC_STATUS_OK)
+                    kbd_yield = 1;  // Cleared again on UNKCMD (send_cmd)
                 return (BEC_MSG_INTERFACE_KBD);
             }
             if (rc == BEC_STATUS_TIMEOUT)
@@ -810,8 +869,17 @@ determine_msg_interface(void)
         }
     }
 
-    /* Attempt message through keyboard */
+    /*
+     * Attempt message through keyboard, asking for keystrokes to be sent
+     * after replies. Firmware which doesn't know BEC_CMD_KBD_YIELD (and
+     * the BEC firmware updater) replies UNKCMD: the BEC is there.
+     */
+    kbd_yield = 1;
     rc = send_kbd_cmd(BEC_CMD_NOP, NULL, 0, NULL, 0, &replylen);
+    if (rc == BEC_STATUS_UNKCMD) {
+        kbd_yield = 0;
+        return (BEC_MSG_INTERFACE_KBD);
+    }
     if (rc == 0)
         return (BEC_MSG_INTERFACE_KBD);
     if ((rc == BEC_STATUS_REPLYCRC) || (rc == BEC_STATUS_BADMAGIC)) {
@@ -826,6 +894,7 @@ determine_msg_interface(void)
         return (BEC_MSG_INTERFACE_KBD);
     }
 
+    kbd_yield = 0;
     return (BEC_MSG_INTERFACE_UNKNOWN);
 }
 
@@ -964,8 +1033,29 @@ send_cmd(uint8_t cmd, void *arg, uint16_t arglen,
 
     switch (bec_msg_interface) {
         case BEC_MSG_INTERFACE_KBD:
+            if (!kbd_yield && (++kbd_yield_count >= 200)) {
+                /*
+                 * Check again whether the BEC firmware handles
+                 * BEC_CMD_KBD_YIELD: the BEC may have been running its
+                 * firmware updater, or older firmware, before.
+                 */
+                uint len;
+                kbd_yield_count = 0;
+                kbd_yield = 1;
+                if (send_kbd_cmd(BEC_CMD_NOP, NULL, 0, NULL, 0, &len) !=
+                    BEC_STATUS_OK)
+                    kbd_yield = 0;
+            }
             *replyalen = 0;
             rc = send_kbd_cmd(cmd, arg, arglen, reply, replymax, replyalen);
+            if ((rc == BEC_STATUS_UNKCMD) && kbd_yield) {
+                /* Firmware (or its updater) without BEC_CMD_KBD_YIELD */
+                kbd_yield = 0;
+                kbd_yield_count = 0;
+                *replyalen = 0;
+                rc = send_kbd_cmd(cmd, arg, arglen, reply, replymax,
+                                  replyalen);
+            }
             kbd_rate_check(rc, arglen, *replyalen);
             break;
         case BEC_MSG_INTERFACE_RTC:

@@ -680,6 +680,7 @@ cmd_amiga(int argc, char * const *argv)
                amiga_keyboard_has_sync ? "Has" : "No",
                amiga_keyboard_sent_wake ? "Sent" : "Did not send",
                keyboard_cap_src_req ? ", Capture" : "");
+        keyboard_show_stats();
     } else {
         printf("Unknown argument %s\n", argv[1]);
         return (RC_USER_HELP);

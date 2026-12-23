@@ -62,6 +62,46 @@ static uint8_t   keyboard_cap_src;      // Capture source (0 = None, 1 = HID)
 volatile uint64_t keyboard_cap_timeout;  // Capture timeout
 static uint64_t   amiga_kbd_msg_in_timeout;  // Message from Amiga timeout
 static uint64_t   amiga_kbd_msg_out_holdoff; // Suspend keystrokes to Amiga
+static volatile uint kbd_msg_rx_seq;     // Messages received from the Amiga
+static volatile uint kbd_rx_bits;        // Message bits received
+static volatile uint32_t kbd_rx_last_bit;  // Time of the last message bit
+static uint8_t kbd_collide_reply;        // Amiga is owed a "send again" reply
+static uint    kbd_collide_seq;          // kbd_msg_rx_seq at that collision
+
+/*
+ * Keystrokes are held off this long after a message from the Amiga (and
+ * after its reply), as more messages usually follow. This must be well
+ * below the Amiga key repeat delay: a key up which is held back for too
+ * long makes input.device repeat the key. The Amiga also needs time after
+ * a reply (it checks the CRC with interrupts disabled) before
+ * keyboard.device can take a keystroke.
+ */
+#define KBD_MSG_HOLDOFF_MSEC     50
+
+/*
+ * After a keystroke collided with a message, the Amiga may be waiting for
+ * a reply with interrupts disabled, where it takes anything the BEC sends
+ * as reply data: a keystroke sent then is lost. The Amiga waits 200 ms or
+ * more (becfs: 1700 ms). Keystrokes are held off for this long, unless a
+ * message arrives first (the usual case, see kbd_collide_poll), which
+ * restarts the regular holdoff.
+ */
+#define KBD_COLLIDE_HOLDOFF_MSEC 2000
+
+/* Keystroke to Amiga statistics */
+static uint kbd_tx_count;            // Keystrokes acknowledged by the Amiga
+static uint kbd_tx_collide_send;     // Amiga drove KBCLK during a keystroke
+static uint kbd_tx_collide_ack;      // Message arrived instead of the ACK
+static uint kbd_tx_collide_late;     // "ACK" was the start of a message
+static uint kbd_tx_lost_sync;        // Lost sync (no ACK or KBDATA stuck)
+static uint kbd_tx_yield;            // Keystrokes sent following a reply
+static volatile uint8_t kbd_tx_busy; // Keystroke send is in progress
+uint8_t keyboard_yield_req;          // Send a keystroke after this reply
+uint    keyboard_yield_msgs;         // Requests with BEC_CMD_KBD_YIELD
+static uint kbd_tx_yield_try;        // Keystrokes attempted after a reply
+
+#define KBD_YIELD_LEAD_USEC 100      // Reply end to keystroke start
+#define KBD_YIELD_ACK_MSEC  50       // Amiga may be slow to check reply CRC
 static uint8_t   keyboard_cap_prod;
 static uint8_t   keyboard_cap_cons;
 static uint16_t  keyboard_cap_buf[64];
@@ -974,11 +1014,250 @@ keyboard_reset_button_press(uint hold, uint longreset)
  * releases KCLK, waits 20 usec, then releases KDAT. This results in a
  * bit rate of 17 kbps.
  */
+/*
+ * kbd_delay_watch_kbclk
+ * ---------------------
+ * Delays for the specified time while KBCLK is released by the BEC.
+ * Returns non-zero (early) if KBCLK is seen low, which means that the
+ * Amiga is clocking out a message.
+ */
+static uint
+kbd_delay_watch_kbclk(uint usec)
+{
+    uint32_t start = TIM_CNT(TIM2);
+    uint32_t ticks = (uint32_t) timer_usec_to_tick(usec);
+
+    while (TIM_CNT(TIM2) - start < ticks) {
+        if ((get_kbclk() == 0) && (get_kbclk() == 0))
+            return (1);
+    }
+    return (0);
+}
+
+/*
+ * kbd_collide_send
+ * ----------------
+ * Called (with the KBCLK interrupt enabled again) when the Amiga was seen
+ * to drive the keyboard lines while a keystroke was being sent to it.
+ * Returns non-zero if the Amiga is sending a message.
+ *
+ * Message bits were missed while the keystroke was sent, so the BEC can't
+ * act on this message, and the Amiga would wait for its full reply timeout
+ * with interrupts disabled. If message bits arrive now at the rate of the
+ * Amiga's CIA (a bit takes at most 17 usec; a keyboard which shares the
+ * lines takes about 60 usec), keyboard_poll() will ask the Amiga to send
+ * the message again once it has finished sending.
+ */
+static uint
+kbd_collide_send(uint rx_seq)
+{
+    uint bits = kbd_rx_bits;
+
+    timer_delay_usec(250);
+    bits = kbd_rx_bits - bits;
+    if ((bits < 2) && (kbd_msg_rx_seq == rx_seq))
+        return (0);
+    kbd_tx_collide_send++;
+    if ((bits >= 8) && (kbd_msg_rx_seq == rx_seq)) {
+        kbd_collide_seq   = rx_seq;
+        kbd_collide_reply = 1;
+    }
+    return (1);
+}
+
+/*
+ * kbd_collide_poll
+ * ----------------
+ * After a keystroke collided with a message from the Amiga, waits for the
+ * Amiga to finish sending, then asks it to send the message again.
+ */
+static void
+kbd_collide_poll(void)
+{
+    if (kbd_msg_rx_seq != kbd_collide_seq) {
+        kbd_collide_reply = 0;  // A message arrived intact
+        return;
+    }
+    if (TIM_CNT(TIM2) - kbd_rx_last_bit < (uint32_t) timer_usec_to_tick(2000))
+        return;  // The Amiga may still be sending
+
+    exti_disable_request(EXTI9);
+    kbd_collide_reply = 0;
+    if (kbd_msg_rx_seq == kbd_collide_seq) {
+        kbd_msg_rx_cur = 0;  // Drop the partial message
+        amiga_kbd_msg_in_timeout = 0;
+        msg_reply_kbd_resend();  // Enables the KBCLK interrupt again
+    } else {
+        exti_enable_request(EXTI9);
+    }
+}
+
+/* kbd_send_code() return values */
+#define KBD_SEND_ACKED     0  // The Amiga acknowledged the keystroke
+#define KBD_SEND_COLLISION 1  // The Amiga sent a message instead
+#define KBD_SEND_LOST_SYNC 2  // No ACK, or KBDATA is stuck low
+
+/*
+ * kbd_send_code
+ * -------------
+ * Clocks one keystroke code out to the Amiga and waits for its ACK.
+ * The code is not sent again here: the caller decides what to do when
+ * it was not acknowledged.
+ */
+static uint
+kbd_send_code(uint code, uint ack_timeout_msec)
+{
+    uint     rx_seq;
+    int      mask;
+    uint64_t ack_timeout;
+
+    dprintf(DF_AMIGA_KEYBOARD, "[tx %x]", code);
+
+    /* Rotate and invert for send */
+    code = ~((code << 1) | (code >> 7));
+    rx_seq = kbd_msg_rx_seq;
+    exti_disable_request(EXTI9);
+    for (mask = 0x80; mask != 0; mask >>= 1) {
+        if (code & mask)
+            set_kbdat_1();
+        else
+            set_kbdat_0();
+
+        /*
+         * KBCLK has been released for at least 20 usec here. If it is low
+         * during the data setup time, the Amiga is driving it: the Amiga
+         * has started to send a message (its serial port is in output
+         * mode, so it does not receive this keystroke).
+         */
+        if (kbd_delay_watch_kbclk(19)) {
+            /* Message bits were lost while EXTI9 was disabled */
+            set_kbdat_1();
+            exti_reset_request(EXTI9);
+            exti_enable_request(EXTI9);
+            if (kbd_collide_send(rx_seq) == 0)
+                kbd_tx_collide_send++;  // No bits followed (message end)
+            return (KBD_SEND_COLLISION);
+        }
+        set_kbclk_0();
+        if ((code & mask) && (get_kbdat() == 0)) {
+            /*
+             * KBDATA was set to 1, but it's low: the Amiga is driving it.
+             * If the Amiga then clocks out message bits, it has just
+             * switched its serial port to output mode to send a message
+             * (collision). Otherwise, assume we've lost sync with the
+             * Amiga. Abort either way.
+             */
+            timer_delay_usec(19);
+            set_kbclk_1();
+            set_kbdat_1();
+            timer_delay_usec(10);  // KBCLK rise time
+            exti_reset_request(EXTI9);
+            exti_enable_request(EXTI9);
+            if (kbd_collide_send(rx_seq))
+                return (KBD_SEND_COLLISION);
+            printf("Lsync1");
+            return (KBD_SEND_LOST_SYNC);
+        }
+        timer_delay_usec(20);
+        set_kbclk_1();
+        timer_delay_usec(20);
+    }
+    set_kbdat_1();
+    timer_delay_usec(10);
+
+    /*
+     * Receive message bits from the Amiga while waiting for the ACK. The
+     * Amiga may start a message at any time: it then disables interrupts,
+     * and a keystroke which keyboard.device has not yet taken may be
+     * dropped. The first KBDATA low of that message must not be taken as
+     * the ACK, or the keystroke is lost (a lost key up makes the key
+     * repeat on the Amiga until another key is pressed).
+     */
+    exti_reset_request(EXTI9);
+    exti_enable_request(EXTI9);
+
+    /* Wait for KBDAT to go low (ACK from Amiga) */
+    ack_timeout = timer_tick_plus_msec(ack_timeout_msec);
+    while (get_kbdat() != 0) {
+        if ((kbd_msg_rx_cur != 0) || (kbd_msg_rx_seq != rx_seq)) {
+            /* The Amiga sent message bits, and did not ACK */
+            kbd_tx_collide_ack++;
+            return (KBD_SEND_COLLISION);
+        }
+        if (timer_tick_has_elapsed(ack_timeout)) {
+            printf("Lsync2");
+            return (KBD_SEND_LOST_SYNC);  // No ACK from Amiga
+        }
+    }
+
+    /*
+     * KBDATA is low. The Amiga holds an ACK for at least 85 usec, with no
+     * KBCLK activity. If message bits follow at once, KBDATA was a data
+     * bit of a message which the Amiga was already sending (a bit takes
+     * at most 17 usec), or the Amiga has just switched its serial port to
+     * output mode to send one (its first bit follows within about 20 usec
+     * on a 68060); the keystroke was not received. This window must stay
+     * shorter than an ACK: a message which follows a real ACK must not
+     * cause the keystroke to be sent again.
+     */
+    uint32_t ack_start = TIM_CNT(TIM2);
+    uint32_t ack_ticks = (uint32_t) timer_usec_to_tick(60);
+    do {
+        if ((kbd_msg_rx_cur != 0) || (kbd_msg_rx_seq != rx_seq)) {
+            kbd_tx_collide_late++;
+            return (KBD_SEND_COLLISION);
+        }
+    } while (TIM_CNT(TIM2) - ack_start < ack_ticks);
+    kbd_tx_count++;
+    return (KBD_SEND_ACKED);
+}
+
+/*
+ * kbd_send_lost_sync
+ * ------------------
+ * Starts the Amiga keyboard sync sequence again. Once sync is regained,
+ * AS_NONE and AS_LOST_SYNC are sent before the next queued keystroke.
+ */
+static void
+kbd_send_lost_sync(void)
+{
+    amiga_keyboard_has_sync  = 0;
+    amiga_keyboard_lost_sync = 2;
+    kbd_tx_lost_sync++;
+}
+
+/*
+ * kbd_next_code
+ * -------------
+ * Returns the next code to send to the Amiga: after sync was lost and
+ * regained, AS_NONE and AS_LOST_SYNC go out before the queued keystrokes.
+ */
+static uint
+kbd_next_code(void)
+{
+    switch (amiga_keyboard_lost_sync) {
+        case 2:
+            return (AS_NONE);
+        case 1:
+            return (AS_LOST_SYNC);
+        default:  // Normal case
+            return (ak_rb[ak_rb_consumer]);
+    }
+}
+
+/* kbd_code_acked() advances past the code which kbd_next_code() gave */
+static void
+kbd_code_acked(void)
+{
+    if (amiga_keyboard_lost_sync)
+        amiga_keyboard_lost_sync--;
+    else
+        ak_rb_consumer = ((ak_rb_consumer + 1) % sizeof (ak_rb));
+}
+
 static void
 amiga_keyboard_send(void)
 {
-    uint code;
-    int  mask;
     static uint64_t timer_kbdata_0;
 
     if (ak_rb_consumer == ak_rb_producer)
@@ -986,12 +1265,6 @@ amiga_keyboard_send(void)
 
     if ((kbd_msg_rx_cur != 0) || (bec_msg_in != 0))
         return;  // Message inbound from Amiga
-
-    if (keyboard_cap_src == BP_SOURCE_AMIGA_SCANCODE) {
-        keyboard_cap_add(ak_rb[ak_rb_consumer]);
-        ak_rb_consumer = ((ak_rb_consumer + 1) % sizeof (ak_rb));
-        return;
-    }
 
     if (get_kbclk() == 0) {
         if (kbd_msg_rx_cur != 0)
@@ -1014,77 +1287,106 @@ amiga_keyboard_send(void)
         }
         return;
     }
-
-    switch (amiga_keyboard_lost_sync) {
-        case 2:
-            code = AS_NONE;
-            break;
-        case 1:
-            code = AS_LOST_SYNC;
-            break;
-        default:  // Normal case
-            code = ak_rb[ak_rb_consumer];
-            break;
-    }
-    dprintf(DF_AMIGA_KEYBOARD, "[tx %x]", code);
-
-    /* Rotate and invert for send */
-    code = ~((code << 1) | (code >> 7));
-    exti_disable_request(EXTI9);
-    for (mask = 0x80; mask != 0; mask >>= 1) {
-        if (code & mask)
-            set_kbdat_1();
-        else
-            set_kbdat_0();
-
-        timer_delay_usec(19);
-        set_kbclk_0();
-        if ((code & mask) && (get_kbdat() == 0)) {
-            /*
-             * KBDATA was set to 1, but it's stuck low. Assume we've lost
-             * sync with the Amiga. Abort.
-             */
-            amiga_keyboard_has_sync  = 0;
-            amiga_keyboard_lost_sync = 2;
-            printf("Lsync1");
-            timer_delay_usec(19);
-            set_kbclk_1();
-            timer_kbdata_0 = 0;
-            exti_reset_request(EXTI9);
-            exti_enable_request(EXTI9);
-            return;
-        }
-        timer_delay_usec(20);
-        set_kbclk_1();
-        timer_delay_usec(20);
-    }
-    set_kbdat_1();
-    timer_delay_usec(10);
-
-    /* Wait for KBDAT to go low (ACK from Amiga) */
-    timer_kbdata_0 = timer_tick_plus_msec(143);  // Spec is 143 msec
-    while (get_kbdat() != 0) {
-        if (timer_tick_has_elapsed(timer_kbdata_0)) {
-            /* No ACK from Amiga */
-            timer_kbdata_0 = 0;
-            amiga_keyboard_has_sync  = 0;
-            amiga_keyboard_lost_sync = 2;
-            printf("Lsync2");
-            exti_reset_request(EXTI9);
-            exti_enable_request(EXTI9);
-            return;
-        }
-    }
-    amiga_keyboard_ack_expected = 1;
-    exti_reset_request(EXTI9);
-    exti_enable_request(EXTI9);
     timer_kbdata_0 = 0;
-//  printf(",%02x,", code);
 
-    if (amiga_keyboard_lost_sync)
-        amiga_keyboard_lost_sync--;
-    else
-        ak_rb_consumer = ((ak_rb_consumer + 1) % sizeof (ak_rb));
+    /*
+     * kbd_tx_busy keeps the message interrupt from also sending this
+     * keystroke (keyboard_yield_send), should a message arrive now.
+     */
+    kbd_tx_busy = 1;
+    switch (kbd_send_code(kbd_next_code(), 143)) {  // Spec is 143 msec
+        case KBD_SEND_ACKED:
+            kbd_code_acked();
+            break;
+        case KBD_SEND_COLLISION:
+            /*
+             * The keystroke collided with a message from the Amiga. Leave
+             * it in the buffer, so that it is sent again once the message
+             * interface is idle. Sync is not lost: the Amiga dropped the
+             * keystroke.
+             */
+            dprintf(DF_AMIGA_KEYBOARD, "[collide]");
+            disable_irq();
+            amiga_kbd_msg_out_holdoff =
+                            timer_tick_plus_msec(KBD_COLLIDE_HOLDOFF_MSEC);
+            enable_irq();
+            break;
+        default:
+            kbd_send_lost_sync();
+            break;
+    }
+    kbd_tx_busy = 0;
+}
+
+/*
+ * keyboard_yield_ready
+ * --------------------
+ * Returns non-zero if a keystroke can be sent to the Amiga right after
+ * the reply to the current message (see keyboard_yield_send).
+ */
+uint
+keyboard_yield_ready(void)
+{
+    if ((ak_rb_consumer == ak_rb_producer) || kbd_tx_busy ||
+        (amiga_keyboard_has_sync == 0) ||
+        (amiga_keyboard_sent_wake == 0) || amiga_in_reset ||
+        (keyboard_cap_src == BP_SOURCE_AMIGA_SCANCODE))
+        return (0);
+    return (1);
+}
+
+/*
+ * keyboard_yield_send
+ * -------------------
+ * Sends one queued keystroke to the Amiga right after a message reply.
+ *
+ * Keystrokes are normally held off while the Amiga is sending messages,
+ * so that they don't collide. Programs such as becfs may send messages
+ * back to back for a long time (reading a large file), and a key up
+ * which is delayed for that long makes the key repeat on the Amiga.
+ * A program which sets BEC_CMD_KBD_YIELD in its request will, when the
+ * reply status has BEC_STATUS_KBD_KEY, wait for one keystroke to arrive
+ * after the reply and let keyboard.device take it before it sends the
+ * next message.
+ *
+ * This may run from the message interrupt (replies from the fast path).
+ */
+static void
+keyboard_yield_send(void)
+{
+    /*
+     * The Amiga is still disabled here, and may have work to do (reply
+     * CRC) before it enables interrupts and keyboard.device can ACK.
+     */
+    timer_delay_usec(KBD_YIELD_LEAD_USEC);
+    kbd_tx_yield_try++;
+    switch (kbd_send_code(kbd_next_code(), KBD_YIELD_ACK_MSEC)) {
+        case KBD_SEND_ACKED:
+            kbd_code_acked();
+            kbd_tx_yield++;
+            break;
+        case KBD_SEND_COLLISION:
+            break;  // Sent again later
+        default:
+            kbd_send_lost_sync();
+            break;
+    }
+}
+
+/*
+ * keyboard_show_stats
+ * -------------------
+ * Displays keystroke to Amiga statistics.
+ */
+void
+keyboard_show_stats(void)
+{
+    printf("Amiga Key Stats %u sent (%u of %u after reply, %u yield msgs), "
+           "%u lost sync, %u collisions (%u send, %u ack, %u late)\n",
+           kbd_tx_count, kbd_tx_yield, kbd_tx_yield_try, keyboard_yield_msgs,
+           kbd_tx_lost_sync,
+           kbd_tx_collide_send + kbd_tx_collide_ack + kbd_tx_collide_late,
+           kbd_tx_collide_send, kbd_tx_collide_ack, kbd_tx_collide_late);
 }
 
 /*
@@ -2066,6 +2368,7 @@ keyboard_handle_msg_from_amiga(void)
 
     amiga_kbd_msg_in_timeout = 0;
     kbd_msg_rx_cur = 0;
+    kbd_msg_rx_seq++;
 
     msg_source = 1;
     if (msg_process_fast() == 0) {
@@ -2075,7 +2378,7 @@ keyboard_handle_msg_from_amiga(void)
          */
         bec_msg_in = rxpos * 2;
     }
-    amiga_kbd_msg_out_holdoff = timer_tick_plus_msec(500);
+    amiga_kbd_msg_out_holdoff = timer_tick_plus_msec(KBD_MSG_HOLDOFF_MSEC);
 }
 
 void
@@ -2116,14 +2419,14 @@ exti9_5_isr(void)
          * not joined with the next one (that would also damage the next
          * one, which the Amiga sees as a reply error).
          */
-        static uint32_t last_bit;
         static uint32_t gap_ticks;
         uint32_t now = TIM_CNT(TIM2);
         if (gap_ticks == 0)
             gap_ticks = (uint32_t) timer_usec_to_tick(10000);  // 10 ms
-        if ((kbd_msg_rx_cur != 0) && (now - last_bit > gap_ticks))
+        if ((kbd_msg_rx_cur != 0) && (now - kbd_rx_last_bit > gap_ticks))
             kbd_msg_rx_cur = 0;
-        last_bit = now;
+        kbd_rx_last_bit = now;
+        kbd_rx_bits++;
     }
     next = kbd_msg_rx_cur + 1;
     if (kbd_msg_rx_cur >= ARRAY_SIZE(bitcap_buf) * 8) {  // Was next: lost
@@ -2283,8 +2586,22 @@ keyboard_reply_msg(void)
 send_fail:
     set_kbdat_1();
 
+    /*
+     * Restart the keystroke holdoff: a slow reply (file I/O) may be sent
+     * long after its request arrived.
+     */
+    disable_irq();
+    amiga_kbd_msg_out_holdoff = timer_tick_plus_msec(KBD_MSG_HOLDOFF_MSEC);
+    enable_irq();
+
     exti_reset_request(EXTI9);
     exti_enable_request(EXTI9);
+
+    if (keyboard_yield_req) {
+        keyboard_yield_req = 0;
+        if (pos == bec_msg_out_max)  // Reply was sent completely
+            keyboard_yield_send();
+    }
 }
 
 void
@@ -2308,6 +2625,9 @@ keyboard_poll(void)
 
     /* Handle incoming BEC message timeout */
     keyboard_handle_msg_timeout();
+
+    if (kbd_collide_reply)
+        kbd_collide_poll();
 
     if (usb_keyboard_count == 0) {
         amiga_keyboard_sent_wake = 0;  // No USB keyboard
@@ -2351,15 +2671,44 @@ keyboard_poll(void)
     if (amiga_in_reset)
         return;
 
+    if (keyboard_cap_src == BP_SOURCE_AMIGA_SCANCODE) {
+        /*
+         * Captured keystrokes are not sent over the keyboard port (the
+         * Amiga gets them with BEC_CMD_POLL_INPUT), so they can't collide
+         * with a message, and must not wait for the message holdoff: a
+         * program such as "bec term" polls faster than the holdoff, and
+         * would never get a keystroke.
+         */
+        while (ak_rb_consumer != ak_rb_producer) {
+            keyboard_cap_add(ak_rb[ak_rb_consumer]);
+            ak_rb_consumer = ((ak_rb_consumer + 1) % sizeof (ak_rb));
+        }
+        return;
+    }
+
     if (kbd_msg_rx_cur != 0) {
         return;  // Can't send anything because Amiga initiated a message
     }
 
+    if ((amiga_keyboard_has_sync == 0) && amiga_keyboard_msg_sync) {
+        /*
+         * A valid message from the Amiga counts as sync. Take it without
+         * waiting for the message holdoff, so that keystrokes can follow
+         * replies again (keyboard_yield_send) while messages are sent
+         * back to back.
+         */
+        amiga_keyboard_sync();
+    }
+
     if (amiga_kbd_msg_out_holdoff != 0) {
         /* Keystrokes are suspended while BEC message interface is active */
-        if (timer_tick_has_elapsed(amiga_kbd_msg_out_holdoff))
+        uint elapsed;
+        disable_irq();  // The message interrupt restarts the holdoff
+        elapsed = timer_tick_has_elapsed(amiga_kbd_msg_out_holdoff);
+        if (elapsed)
             amiga_kbd_msg_out_holdoff = 0;
-        else
+        enable_irq();
+        if (!elapsed)
             return;
     }
     if (amiga_keyboard_has_sync == 0) {

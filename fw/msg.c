@@ -49,6 +49,7 @@ static const uint8_t testpatt_reply[] = {
 };
 
 uint8_t msg_source;  // 0 = RTC, 1 = Keyboard
+static uint8_t msg_kbd_yield;  // Request had BEC_CMD_KBD_YIELD
 
 static void
 msg_reply(uint rstatus, uint rlen1, const void *data1,
@@ -65,6 +66,14 @@ msg_reply(uint rstatus, uint rlen1, const void *data1,
     bec_msg_out = 0;
     bec_msg_outbuf[0] = 0xcd;  // bec_magic
     bec_msg_outbuf[1] = 0x68;  // bec_magic
+    if ((msg_source == 1) && msg_kbd_yield) {
+        /* One keystroke may follow the reply to this request */
+        msg_kbd_yield = 0;
+        if (keyboard_yield_ready()) {
+            rstatus |= BEC_STATUS_KBD_KEY;
+            keyboard_yield_req = 1;
+        }
+    }
     bec_msg_outbuf[2] = rstatus;
     bec_msg_outbuf[3] = (uint8_t) (rlen >> 8);
     bec_msg_outbuf[4] = (uint8_t) rlen;
@@ -93,6 +102,22 @@ msg_reply(uint rstatus, uint rlen1, const void *data1,
 }
 
 /*
+ * msg_reply_kbd_resend
+ * --------------------
+ * Tells the Amiga (keyboard interface) to send its message again: the
+ * message was damaged by a keystroke which the BEC was sending at the
+ * same time. Without a reply, the Amiga would wait for its full reply
+ * timeout with interrupts disabled.
+ */
+void
+msg_reply_kbd_resend(void)
+{
+    msg_source    = 1;
+    msg_kbd_yield = 0;
+    msg_reply(BEC_STATUS_CRC, 0, NULL, 0, NULL);
+}
+
+/*
  * msg_reply_wait
  * --------------
  * Waits for the Amiga to finish reading a reply sent via the RTC interface.
@@ -115,6 +140,7 @@ msg_process_fast(void)
     uint32_t crc_expect;
     uint32_t crc_calc;
 
+    msg_kbd_yield = 0;
     if (BEC_MSG_HDR_LEN + msglen + BEC_MSG_CRC_LEN > sizeof (bec_msg_inbuf)) {
         /* Can't have been received; don't read the CRC past the buffer */
         msg_reply(BEC_STATUS_BADLEN, 0, NULL, 0, NULL);
@@ -130,6 +156,16 @@ msg_process_fast(void)
                "cmd=%02x l=%04x CRC %08lx != calc %08lx",
                cmd, msglen, crc_expect, crc_calc);
         return (1);
+    }
+    if ((msg_source == 1) && (cmd & BEC_CMD_KBD_YIELD)) {
+        /*
+         * The CRC has been checked: remove the flag from the message, so
+         * that the slow path also sees the command without it.
+         */
+        cmd &= ~BEC_CMD_KBD_YIELD;
+        bec_msg_inbuf[2] = cmd;
+        msg_kbd_yield = 1;
+        keyboard_yield_msgs++;
     }
     switch (cmd) {
         case BEC_CMD_NULL:

@@ -34,6 +34,10 @@ void keyboard_usb_input_mm(uint16_t *ch, uint count);    // USB multimedia input
 void keyboard_usb_input_sysctl(uint16_t buttons);        // USB system ctl key
 void keyboard_term(void);  // ASCII terminal input to Amiga
 void keyboard_force_sync(void);  // Force a re-sync with Amiga keyboard
+void keyboard_show_stats(void);  // Show keystroke to Amiga statistics
+uint keyboard_yield_ready(void); // Keystroke can follow a message reply
+extern uint    keyboard_yield_msgs; // Requests with BEC_CMD_KBD_YIELD
+extern uint8_t keyboard_yield_req; // Send a keystroke after this reply
 void keyboard_get_default_keys(uint start, uint count, uint8_t *buf);
 void keyboard_set_defaults(void);
 uint keyboard_reset_warning(void);

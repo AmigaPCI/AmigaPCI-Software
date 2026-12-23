@@ -79,7 +79,20 @@
  */
 #define BEC_CMD_FSEQ         0x80  // File request sequence bit
 
+/*
+ * Keyboard interface only: a request with BEC_CMD_KBD_YIELD set in its
+ * command tells the BEC that the sender handles BEC_STATUS_KBD_KEY in
+ * the reply status. With that status bit, the BEC sends one keystroke
+ * right after the reply; the sender must wait for it and let
+ * keyboard.device take it before it sends another message. Keystrokes
+ * (a key up especially) then get through while messages are sent back
+ * to back. Firmware which does not know the bit replies
+ * BEC_STATUS_UNKCMD.
+ */
+#define BEC_CMD_KBD_YIELD    0x40  // Sender accepts BEC_STATUS_KBD_KEY
+
 /* Status codes returned by AmigaPCI STM32 */
+#define BEC_STATUS_KBD_KEY   0x80  // Flag: a keystroke follows this reply
 #define BEC_STATUS_OK        0x00  // Success
 #define BEC_STATUS_FAIL      0x01  // Generic failure
 #define BEC_STATUS_LOOPBACK  0x02  // Special loopback return code
