@@ -704,9 +704,11 @@ bec_test_commands(void)
     /* BEC_CMD_UPTIME */
     uint64_t usecs1;
     uint64_t usecs2;
+    Forbid();
     rc = send_cmd(BEC_CMD_UPTIME, NULL, 0, &usecs1, sizeof (usecs1), NULL);
-    Delay(1);
+    cia_spin(14318);  // 20 ms of E clock ticks; does not break Forbid()
     rc2 = send_cmd(BEC_CMD_UPTIME, NULL, 0, &usecs2, sizeof (usecs2), NULL);
+    Permit();
 
     if ((rc != 0) || (rc2 != 0)) {
         printf("FAIL: UPTIME (%s) (%s)\n", bec_err(rc), bec_err(rc2));
@@ -715,7 +717,8 @@ bec_test_commands(void)
 
     } else {
         uint64_t diff = usecs2 - usecs1;
-        if ((diff < 19500) || (diff > 200000)) {
+        if ((diff < 19500) || (diff > 40000)) {
+            /* Range of 19.5 ms to 40 ms to accommodate slow or busy Amiga */
             printf("FAIL: UPTIME not accurate: 20000 expected, but got %s: ",
                    ull_to_str(diff, buf, sizeof (buf)));
             print_us_diff(usecs1, usecs2);
