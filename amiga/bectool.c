@@ -1528,7 +1528,7 @@ gadgets_create(void)
         return (0);
     }
 
-    edit_hook.h_Entry = (ULONG (*)()) edit_hook_func;
+    edit_hook.h_Entry = (ULONG (*)()) (void (*)(void)) edit_hook_func;
     memset(shown_enable, -1, sizeof (shown_enable));
 
     gad = CreateContext(&gadgets);
